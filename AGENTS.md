@@ -54,7 +54,8 @@ in-flight Codex runs, so installs are rare and deliberate:
   folder the plugin is read from.
 - Update it only after a merge, and only when no Codex run is in flight in
   any session. The plugin's store file under `~/.claude/plugins/store/` has no
-  `inflight/` or `run/` keys then, and `pgrep -f "codex exec"` finds nothing.
+  `inflight/` or `run/` keys then, and neither `pgrep -f "codex exec"` nor
+  `pgrep -f "agy .*--log-file"` finds anything (Antigravity runs have `agy-` ids).
 - Update steps:
 
   ```

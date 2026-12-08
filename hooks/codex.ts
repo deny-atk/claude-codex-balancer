@@ -39,6 +39,10 @@ export const PROMPT_ARG_LIMIT_BYTES = 100 * 1024
 
 export type Sandbox = 'read-only' | 'workspace-write'
 
+/** The outside backend a run used, and the name its texts give it. */
+export type Backend = 'codex' | 'antigravity'
+export const BACKEND_NAME: Record<Backend, string> = { codex: 'Codex', antigravity: 'Antigravity' }
+
 // ---------- argv ----------
 
 export function parseEffortMap(s: string): Record<string, string> {
@@ -195,11 +199,13 @@ export function grantsFor(text: string | undefined, key: string): string[] {
 export type CodexUsage = Record<string, number>
 export type ParserState = {
   threadId?: string; finalMessage?: string; usage?: CodexUsage; failureMessage?: string; limitHit: boolean
+  failed?: boolean // the stream itself said the run did not finish (agy); Codex runs leave it unset
 }
+export type EventParser = { state: ParserState; feed(text: string): void; flush(): void }
 
 const LIMIT_RE = /usage limit|rate limit|limit reached/i
 
-export function createEventParser() {
+export function createEventParser(): EventParser {
   const state: ParserState = { limitHit: false }
   let buf = ''
   const line = (raw: string) => {
@@ -269,9 +275,10 @@ async function boundedCleanup(
 export async function runCodex($: $, o: {
   argv: string[]; input?: string; cwd: string; timeoutMs: number; signal?: AbortSignal
   cleanupMs?: number // how long to wait for the child to exit after a stop (default 5 s)
+  parser?: () => EventParser // the CLI's event format; Codex's by default
 }): Promise<CodexRun> {
   const t0 = await $.clock.now()
-  const parser = createEventParser()
+  const parser = (o.parser ?? createEventParser)()
   const ac = new AbortController()
   let timedOut = false
   const onAbort = () => ac.abort()
@@ -322,7 +329,7 @@ export async function runCodex($: $, o: {
   parser.flush()
   const s = parser.state
   const outcome: CodexRun['outcome'] = stopped ??
-    (exitCode === 0 && s.finalMessage ? (isBlocked(s.finalMessage) ? 'blocked' : 'ok') : 'failed')
+    (exitCode === 0 && s.finalMessage && !s.failed ? (isBlocked(s.finalMessage) ? 'blocked' : 'ok') : 'failed')
   return {
     outcome, exitCode, threadId: s.threadId, finalMessage: s.finalMessage, usage: s.usage,
     failureMessage: s.failureMessage ?? spawnMessage, limitHit: s.limitHit,
@@ -420,10 +427,11 @@ const GIT_LINES_MAX = 50
 
 export function buildReport(o: {
   finalMessage: string; model?: string; effort: string; durationMs: number; threadId?: string; maxResultChars: number
-  fullTextPath?: string; gitStatus?: string[] | null; sandbox: Sandbox
+  fullTextPath?: string; gitStatus?: string[] | null; sandbox: Sandbox; backend?: Backend
 }): string {
-  const session = o.threadId ? `, session ${o.threadId.slice(0, 4)}…` : ''
-  const head = `[balancer] Ran on Codex (model ${o.model || 'default'}, effort ${o.effort}, ${formatDuration(o.durationMs)}${session}). Treat as a subagent report; verify before relying on it.`
+  const backend = o.backend ?? 'codex'
+  const session = o.threadId ? `, ${backend === 'codex' ? 'session' : 'conversation'} ${o.threadId.slice(0, 4)}…` : ''
+  const head = `[balancer] Ran on ${BACKEND_NAME[backend]} (model ${o.model || 'default'}, effort ${o.effort}, ${formatDuration(o.durationMs)}${session}). Treat as a subagent report; verify before relying on it.`
   const cutIt = o.finalMessage.length > o.maxResultChars
   let out = head + '\n\n' + (cutIt ? o.finalMessage.slice(0, o.maxResultChars) : o.finalMessage)
   if (cutIt) {
@@ -440,31 +448,37 @@ export function buildReport(o: {
 export const PARTIAL_MAX_CHARS = 4000
 const cutPartial = (t: string) => (t.length > PARTIAL_MAX_CHARS ? t.slice(0, PARTIAL_MAX_CHARS) + '\n[cut]' : t)
 
-/** Codex's last message from a run that stopped, labelled for Claude: to be checked, not believed. */
-export function partialBlock(reason: string, text: string): string {
-  return `[balancer] A previous attempt at this task on Codex stopped (${reason}). Its partial notes follow. ` +
+/** The outside backend's last message from a run that stopped, labelled for Claude: to be checked, not believed. */
+export function partialBlock(reason: string, text: string, backend: Backend = 'codex'): string {
+  return `[balancer] A previous attempt at this task on ${BACKEND_NAME[backend]} stopped (${reason}). Its partial notes follow. ` +
     `They are unverified: verify them before relying on them.\n\n${cutPartial(text)}`
 }
 
 export function buildFailureText(o: {
   reason: string; changedFiles: string[] | null; sandbox: Sandbox
   patchPath?: string; untracked?: string[]; partial?: { text: string; path?: string }; resumeThreadId?: string
+  backend?: Backend
 }): string {
+  const backend = o.backend ?? 'codex'
+  const name = BACKEND_NAME[backend]
   let out: string
   if (o.changedFiles && o.changedFiles.length > 0) {
-    out = `Codex stopped before finishing (${o.reason}). Files changed so far: ${o.changedFiles.join(', ')}. ` +
+    out = `${name} stopped before finishing (${o.reason}). Files changed so far: ${o.changedFiles.join(', ')}. ` +
       'Do not re-run the whole task from the top: inspect those files and decide how to continue.'
     if (o.patchPath) out += ` The diff of the tracked changes is saved in ${o.patchPath}.`
     if (o.untracked && o.untracked.length > 0) {
       out += ` Untracked files (a diff does not hold them, they are still on disk): ${o.untracked.join(', ')}.`
     }
-  } else if (o.changedFiles === null) out = `Codex could not run the task (${o.reason}). Balancer could not check for changed files.`
-  else out = `Codex could not run the task (${o.reason}). No files were changed.`
+  } else if (o.changedFiles === null) out = `${name} could not run the task (${o.reason}). Balancer could not check for changed files.`
+  else out = `${name} could not run the task (${o.reason}). No files were changed.`
   if (o.partial) {
-    out += `\n\nCodex's last message before it stopped${o.partial.path ? ` (saved in ${o.partial.path})` : ''}, unverified:\n${cutPartial(o.partial.text)}`
+    out += `\n\n${name}'s last message before it stopped${o.partial.path ? ` (saved in ${o.partial.path})` : ''}, unverified:\n${cutPartial(o.partial.text)}`
   }
   if (o.resumeThreadId) {
-    out += `\n\nCodex session ${o.resumeThreadId}. After the limit resets, \`codex exec resume ${o.resumeThreadId}\` continues it (Balancer does not run this).`
+    const id = o.resumeThreadId
+    out += backend === 'codex'
+      ? `\n\nCodex session ${id}. After the limit resets, \`codex exec resume ${id}\` continues it (Balancer does not run this).`
+      : `\n\nAntigravity conversation ${id}. After the limit resets, \`agy -r ${id}\` continues it (Balancer does not run this).`
   }
   return out
 }
@@ -512,6 +526,6 @@ export function taskStopRecord(o: { taskId: string; description: string }): Buil
   }
 }
 
-export function newAgentId(): string {
-  return 'codex-' + crypto.randomUUID()
+export function newAgentId(backend: Backend = 'codex'): string {
+  return (backend === 'codex' ? 'codex-' : 'agy-') + crypto.randomUUID()
 }

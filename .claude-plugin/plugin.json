@@ -1,7 +1,7 @@
 {
   "name": "balancer",
-  "version": "0.2.14",
-  "description": "Shares delegated subagent work between Claude and the local Codex CLI so both subscriptions are used at a similar pace.",
+  "version": "0.3.0",
+  "description": "Shares delegated subagent work between Claude, the local Codex CLI and, when switched on, Google's Antigravity CLI, so the subscriptions are used at a similar pace.",
   "author": {
     "name": "Balancer"
   },
@@ -10,12 +10,13 @@
     "mode": {
       "type": "string",
       "title": "Mode",
-      "description": "auto balances by runway; claude, codex or off force the route",
+      "description": "auto balances by runway; claude, codex, antigravity or off force the route",
       "default": "auto",
       "options": [
         "auto",
         "claude",
         "codex",
+        "antigravity",
         "off"
       ]
     },
@@ -114,6 +115,30 @@
       "title": "Nudge",
       "description": "Inject the delegation nudge when Claude is tight",
       "default": true
+    },
+    "antigravity": {
+      "type": "boolean",
+      "title": "Antigravity",
+      "description": "Also route eligible writing subagents to Google's Antigravity CLI (agy). Their briefs then go to Google. Applies to every project",
+      "default": false
+    },
+    "maxConcurrentAntigravity": {
+      "type": "number",
+      "title": "Max concurrent Antigravity tasks",
+      "description": "Across all sessions on this machine",
+      "default": 2
+    },
+    "antigravityModelMap": {
+      "type": "string",
+      "title": "Antigravity model map",
+      "description": "Agent model to the lowest agy model id, as model=id pairs; a higher requested effort raises the id's effort suffix",
+      "default": "fable=gemini-4-neon-xhigh,opus=gemini-4-neon-high,sonnet=gemini-4-neon-medium,haiku=gemini-4-hydrogen-high"
+    },
+    "antigravityModel": {
+      "type": "string",
+      "title": "Antigravity model",
+      "description": "agy model id for Agent calls whose model is not in the map",
+      "default": "gemini-4-neon-high"
     }
   }
 }
