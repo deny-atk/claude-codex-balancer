@@ -24,7 +24,7 @@ export function parseAgyQuota(stdout: string, now: number): ProviderReading | nu
     if (!isObj(g) || !Array.isArray(g.buckets)) continue
     for (const b of g.buckets) {
       if (!isObj(b) || typeof b.id !== 'string' || !b.id.startsWith('gemini-')) continue
-      const mins = typeof b.window === 'string' ? WINDOW_MINUTES[b.window] : undefined
+      const mins = typeof b.window === 'string' && Object.hasOwn(WINDOW_MINUTES, b.window) ? WINDOW_MINUTES[b.window] : undefined
       const f = b.remaining_fraction
       if (mins === undefined || typeof f !== 'number' || !Number.isFinite(f)) continue
       const used = Math.min(100, Math.max(0, 100 * (1 - f)))
@@ -100,7 +100,7 @@ export function agyPrompt(prompt: string, cwd: string, agent?: { type: string; b
 
 // ---------- outer sandbox (macOS sandbox-exec) ----------
 
-const sbplString = (p: string): string => {
+export const sbplString = (p: string): string => {
   if (/[\x00-\x1f]/.test(p)) throw new Error('path with a control character')
   return `"${p.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }

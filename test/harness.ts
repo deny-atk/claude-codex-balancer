@@ -19,7 +19,7 @@ export const CLAUDE_MARK = { status: 'claude-ran' }
 export const CODEX_TEXT = 'CODEX-ANSWER-42'
 
 export type Script = 'ok' | 'fail' | 'limit' | 'missing' | 'hang' | 'gate'
-export type AgyScript = 'ok' | 'fail' | 'limit' | 'denied' | 'missing'
+export type AgyScript = 'ok' | 'fail' | 'limit' | 'denied' | 'missing' | 'hang'
 export const CONV = '7c2e4b1a-0d3f-4e5a-9b8c-1d2e3f4a5b6c'
 /** One Gemini quota group as `agy -p /quota --output-format json` prints it; fractions are what is left. */
 export type AgyQuota = { five: number; fiveReset?: number; weekly: number; weeklyReset?: number }
@@ -109,6 +109,7 @@ export type World = {
   commands: string[] // command.register names
   clock: { advance: (ms: number) => Promise<void> }
   agyQuota: AgyQuota | null // what `agy -p /quota` reports; null = agy missing
+  agyQuotaRaw?: string // printed instead, with exit 0: an answer that does not parse
   agyQuotaCalls: number
   agyScript: AgyScript
   agyDenied: string // the action a 'denied' run names
@@ -202,6 +203,7 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
     if (a === 'agy' && b === '-p' && e.argv[2] === '/quota') {
       w.agyQuotaCalls++
       if (w.agyQuota === null) throw new Error('spawn agy ENOENT')
+      if (w.agyQuotaRaw !== undefined) return { value: { exitCode: 0, stdout: w.agyQuotaRaw, stderr: '' } }
       return { value: { exitCode: 0, stdout: agyQuotaJson(w.agyQuota) + '\n', stderr: '' } }
     }
     if (a === 'codex' && b === 'login') { w.loginChecks++; if (w.loginThrows) throw new Error('spawn codex ENOENT'); return { value: { exitCode: w.loggedIn ? 0 : 1, stdout: '', stderr: '' } } }
@@ -257,7 +259,8 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
       let code = 0
       try {
         yield ev({ event: 'init', conversation_id: CONV, init: { model: 'gemini-x', tools: [] } })
-        if (w.agyScript === 'ok') { yield step(w.finalText); yield result({ status: 'SUCCESS', response: w.finalText }) }
+        if (w.agyScript === 'hang') await new Promise<void>(res => next.signal.addEventListener('abort', () => res(), { once: true }))
+        else if (w.agyScript === 'ok') { yield step(w.finalText); yield result({ status: 'SUCCESS', response: w.finalText }) }
         else if (w.agyScript === 'denied') yield result({ status: 'SUCCESS', response: '', denied_actions: [{ action: w.agyDenied, display_name: 'Bash' }] })
         else {
           if (w.partial) yield step(w.partial)

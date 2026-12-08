@@ -395,8 +395,12 @@ async function agyState($: EngineInterface, st: State, now: number, force = fals
     return { available: false, reading: null }
   }
   // The quota service answers from replicas a point or two apart: merged like Claude's, a flip never lowers the figure.
-  const merged = mergeClaude(stored, q.reading, now)
-  if (q.reading && merged) await quietly(() => saveReading($, 'antigravity', merged))
+  // Read, merge and write as one step, as for Claude: two reads in flight must not save over each other.
+  const merged = await st.measureQueue(async () => {
+    const m = mergeClaude(await loadReading($, 'antigravity'), q.reading, now)
+    if (m) await quietly(() => saveReading($, 'antigravity', m))
+    return m
+  })
   st.cache.put('antigravity', merged, now)
   return { available: true, reading: merged }
 }
@@ -414,9 +418,10 @@ async function refreshAgy($: EngineInterface, st: State): Promise<void> {
 }
 
 // agy reads its agent profiles from ~/.gemini/agents; the profile limits the run to file and sandboxed shell tools.
+// Throws when the profile cannot be written: agy would then run without it, or with an old one.
 async function ensureAgentFile($: EngineInterface): Promise<void> {
   const home = await $.env.get('HOME')
-  if (!home) return
+  if (!home) throw new Error('no HOME for the agy agent profile')
   const path = `${home}/.gemini/agents/${AGY_AGENT}.md`
   let text: unknown
   try { text = await $.fs.read(path) } catch { /* missing */ }
@@ -903,12 +908,15 @@ async function runTask($: EngineInterface, st: State, c: Task, signal: AbortSign
     // Codex does not create the folder of its -o file; $.fs.write makes missing parents.
     try { await $.fs.write(c.outFile, '') } catch { /* best effort */ }
     if (agy) {
-      await quietly(() => ensureAgentFile($)) // a missing profile fails the run, which then falls back like any failure
+      // Without its profile agy would run with its default tools, so the run stops here and falls back like a failed start.
+      const profiled = await ensureAgentFile($).then(() => true, () => false)
       const { writable, home } = await sandboxPaths($, [c.cwd, ...roots.addDirs])
-      run = await runCodex($, {
-        argv: buildAgyArgv({ model: c.model!, prompt: c.prompt, cwd: c.cwd, addDirs: roots.addDirs, logFile: `${c.base}.agy.log`, writable, home, ...(c.agent ? { agent: c.agent } : {}) }),
-        cwd: c.cwd, timeoutMs: st.opts.taskTimeoutMs, signal, parser: createAgyParser,
-      })
+      run = profiled
+        ? await runCodex($, {
+          argv: buildAgyArgv({ model: c.model!, prompt: c.prompt, cwd: c.cwd, addDirs: roots.addDirs, logFile: `${c.base}.agy.log`, writable, home, ...(c.agent ? { agent: c.agent } : {}) }),
+          cwd: c.cwd, timeoutMs: st.opts.taskTimeoutMs, signal, parser: createAgyParser,
+        })
+        : { outcome: 'spawn-error', exitCode: null, failureMessage: 'could not write the agy agent profile', limitHit: false, durationMs: 0 }
     } else {
       const built = buildCodexArgv({
         cwd: c.cwd, sandbox: c.sandbox, effort: c.effort, model: c.model,

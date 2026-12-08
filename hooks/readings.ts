@@ -191,8 +191,9 @@ export async function codexAvailable($: EngineInterface): Promise<boolean> {
 export async function readAgyQuota($: EngineInterface, now: number): Promise<{ ok: boolean; reading: ProviderReading | null }> {
   try {
     const r = await $.process.run(['agy', '-p', '/quota', '--output-format', 'json'], { timeoutMs: 30000 })
-    if (r.exitCode !== 0) return { ok: false, reading: null }
-    return { ok: true, reading: parseAgyQuota(r.stdout, now) }
+    // An answer without a Gemini reading means agy changed its output or answered for another account: unavailable.
+    const reading = r.exitCode === 0 ? parseAgyQuota(r.stdout, now) : null
+    return { ok: reading !== null, reading }
   } catch {
     return { ok: false, reading: null }
   }

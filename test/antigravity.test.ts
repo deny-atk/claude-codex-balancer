@@ -3,11 +3,11 @@
 import { test, expect } from 'claude-code/testing'
 import { formatBalance, formatRowLine, formatStatus } from '../hooks/balance'
 import { PREAMBLE } from '../hooks/codex'
-import { AGY_AGENT, AGY_AGENT_TEXT, AGY_PROMPT_MAX_BYTES, AGY_SETTINGS, agyModelFor, agyProfile, buildAgyArgv, createAgyParser, parseAgyQuota } from '../hooks/agy'
+import { AGY_AGENT, AGY_AGENT_TEXT, AGY_PROMPT_MAX_BYTES, AGY_SETTINGS, agyModelFor, agyProfile, buildAgyArgv, createAgyParser, parseAgyQuota, sbplString } from '../hooks/agy'
 import { FIVE_HOUR_MS, SEVEN_DAY_MS, ZERO_COST, decide, score, type DecideInput, type ProviderReading, type WindowReading } from '../hooks/policy'
 import { register } from '../hooks/register'
 import {
-  CODEX_AHEAD, CODEX_TEXT, CONV, CWD, D, DATA, H, HOME, NOW, SID, agent, agyQuotaJson, logLines, reading, settleReal, startSession, world,
+  CODEX_AHEAD, CODEX_TEXT, CONV, CWD, D, DATA, H, HOME, NOW, SID, agent, agyQuotaJson, inflightKeys, logLines, reading, settleReal, startSession, world,
 } from './harness'
 
 const ON = (o: Record<string, unknown> = {}) => ({ options: { antigravity: true, ...o } as any })
@@ -78,6 +78,27 @@ test('prop_dw64_used_stays_in_range_and_matches_the_fraction', () => {
   }
 })
 
+test('dw64_inherited_property_names_are_not_windows', () => {
+  const doc = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: ['toString', 'constructor', '__proto__', 'hasOwnProperty']
+    .map(window => ({ id: 'gemini-x', window, remaining_fraction: 0.5, reset_time: new Date(NOW + H).toISOString() })) }] } } })
+  expect(parseAgyQuota(doc, NOW)).toBeNull()
+})
+
+const UNPARSED: [string, string][] = [
+  ['not_json', 'not json'],
+  ['an_error_status', JSON.stringify({ status: 'ERROR', command: null })],
+  ['no_gemini_group', JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } })],
+]
+for (const [name, raw] of UNPARSED) {
+  test(`dw64_an_exit_zero_answer_that_does_not_parse_makes_antigravity_unavailable_${name}`, ON(), async ($, on) => {
+    const stored = { ...reading({ fiveUsed: 10, fiveLeft: 4 * H, sevenUsed: 10, sevenLeft: 5 * D }), readAt: NOW - 20 * 60_000 }
+    const w = world(on, { ...CLAUDE_TIGHT, 'reading/antigravity': stored }, { loggedIn: false, agyQuotaRaw: raw })
+    await $.tool.call(writer() as any)
+    expect(agySpawns(w)).toHaveLength(0)
+    expect(logLines(w).at(-1)).toMatchObject({ route: 'claude', reason: 'codex-unavailable' })
+  })
+}
+
 // ---------- 65: replica flip ----------
 
 test('dw65_a_lower_fresh_reading_of_the_same_window_keeps_the_stored_figure', ON(), async ($, on) => {
@@ -88,6 +109,15 @@ test('dw65_a_lower_fresh_reading_of_the_same_window_keeps_the_stored_figure', ON
   expect(r.fiveHour!.used).toBe(40) // the fresh 38 is the other replica's view of the same window
   expect(r.sevenDay!.used).toBe(20)
   expect(r.readAt).toBeGreaterThan(stored.readAt)
+})
+
+test('dw65_each_window_merges_on_its_own', ON(), async ($, on) => {
+  const stored = { ...reading({ fiveUsed: 40, fiveLeft: 4 * H, sevenUsed: 20, sevenLeft: 5 * D }), readAt: NOW - 20 * 60_000 }
+  const w = world(on, { ...CLAUDE_TIGHT, 'reading/antigravity': stored }, { loggedIn: false, agyQuota: { five: 0.62, weekly: 0.7 } })
+  await $.tool.call(writer() as any)
+  const r = w.store.get('reading/antigravity') as ProviderReading
+  expect(r.fiveHour!.used).toBe(40) // lower fresh 5-hour figure: the stored one stays
+  expect(Math.round(r.sevenDay!.used)).toBe(30) // higher fresh weekly figure: taken
 })
 
 // ---------- 66: three-way decide ----------
@@ -117,6 +147,14 @@ test('dw66_the_margin_applies_to_the_best_backend', () => {
   // Claude after: (100-11)/0.8 = 111.25; Antigravity after: (100-25)/0.8 = 93.75; Codex blocked.
   expect(decide(base({ claude: rd(10), codexAvailable: false, antigravity: agyIn({ reading: rd(20) }) })))
     .toMatchObject({ route: 'claude', reason: 'claude-ahead' })
+})
+
+test('dw66_antigravity_must_beat_claude_by_more_than_the_margin', () => {
+  // Claude after: (100-11)/0.8 = 111.25. Antigravity at 3 used: (100-8)/0.8 = 115, ahead by 3.75; at 2 used: exactly 5.
+  for (const used of [3, 2]) {
+    expect(decide(base({ claude: rd(10), codexAvailable: false, antigravity: agyIn({ reading: rd(used) }) }))).toMatchObject({ route: 'claude', reason: 'claude-ahead' })
+  }
+  expect(decide(base({ claude: rd(10), codexAvailable: false, antigravity: agyIn({ reading: rd(1) }) }))).toMatchObject({ route: 'antigravity', reason: 'antigravity-ahead' })
 })
 
 test('dw66_a_blocked_or_cooling_backend_is_skipped', () => {
@@ -266,6 +304,61 @@ test('dw74_a_routed_run_is_wrapped_and_has_no_agy_sandbox_flag', ON(), async ($,
   expect(s!.argv).not.toContain('--sandbox')
 })
 
+test('dw67_bytes_not_characters_and_a_profile_at_the_root_keep_a_call_off_antigravity', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false })
+  await $.tool.call(writer({ prompt: 'é'.repeat(470_000) }) as any) // 470,000 characters, 940,000 bytes
+  w.root = '/proj'
+  w.files.set('/proj/.agents/agents/balancer-writer.md', '---\nname: balancer-writer\n---\n')
+  await $.tool.call(writer() as any)
+  expect(agySpawns(w)).toHaveLength(0)
+  expect(logLines(w).map(l => l.reason)).toEqual(['codex-unavailable', 'codex-unavailable'])
+})
+
+test('dw67_full_antigravity_slots_leave_codex_open', ON(), async ($, on) => {
+  const res = (id: string, backend?: string) => ({ id, sessionId: 'other', startedAt: NOW, cost: { fiveHour: 5, sevenDay: 1 }, agentType: 'general-purpose', ...(backend ? { backend } : {}) })
+  // Two Antigravity runs in flight fill its cap of 2 but leave Codex's two slots free.
+  const w = world(on, { ...CODEX_AHEAD, 'inflight/agy-a': res('agy-a', 'antigravity'), 'inflight/agy-b': res('agy-b', 'antigravity') })
+  await $.tool.call(writer() as any)
+  expect(logLines(w).at(-1)).toMatchObject({ route: 'codex', reason: 'codex-ahead' })
+})
+
+test('dw67_full_codex_slots_leave_antigravity_open_and_its_estimate_apart', ON(), async ($, on) => {
+  const res = (id: string) => ({ id, sessionId: 'other', startedAt: NOW, cost: { fiveHour: 5, sevenDay: 1 }, agentType: 'general-purpose' })
+  // Two Codex runs in flight fill Codex's cap; Antigravity, with no run of its own, takes the call.
+  const w2 = world(on, { ...CLAUDE_TIGHT, 'inflight/codex-a': res('codex-a'), 'inflight/codex-b': res('codex-b') })
+  await $.tool.call(writer() as any)
+  expect(logLines(w2).at(-1)).toMatchObject({ route: 'antigravity', reason: 'antigravity-ahead' })
+  // Its usage delta (0 here) teaches Antigravity's estimate only.
+  expect(w2.store.get('estimate-antigravity/general-purpose')).toEqual({ fiveHour: 3.5, sevenDay: 0.7 })
+  expect(w2.store.has('estimate/general-purpose')).toBe(false)
+})
+
+test('dw74_extra_folders_go_in_as_given_and_as_resolved', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false, toplevel: '/top' }) // the shell folder is below the repository's top
+  w.dirs.add('/top')
+  w.links.set('/top', '/private/top')
+  w.dirs.add('/private/top')
+  await $.tool.call(writer() as any)
+  const [s] = agySpawns(w)
+  expect(s!.argv[2]).toContain('(subpath "/top")')
+  expect(s!.argv[2]).toContain('(subpath "/private/top")')
+  expect(flagValue(s!.argv, '--add-dir')).toBe('/top')
+})
+
+test('prop_dw74_every_path_survives_the_profile_string', () => {
+  const decode = (q: string) => q.slice(1, -1).replace(/\\(.)/g, '$1')
+  let seed = 74
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
+  const alphabet = ['a', '/', '"', '\\', ' ', 'é', '(', ')', ';', '#', '\u2028']
+  for (let i = 0; i < 300; i++) {
+    const p = '/' + Array.from({ length: Math.floor(rnd() * 20) }, () => alphabet[Math.floor(rnd() * alphabet.length)]).join('')
+    const q = sbplString(p)
+    expect(decode(q)).toBe(p)
+    expect(/^"([^"\\]|\\.)*"$/s.test(q)).toBe(true) // one string literal: no unescaped quote inside
+    expect(() => sbplString(p + String.fromCharCode(Math.floor(rnd() * 32)))).toThrow()
+  }
+})
+
 // ---------- 68: stream-json parser ----------
 
 const line = (o: unknown) => JSON.stringify(o) + '\n'
@@ -292,6 +385,25 @@ test('dw68_parser_marks_denied_errors_and_limits', () => {
   const cut = parse(init, step(1, 'so far'), line({ event: 'result', result: { status: 'SUCCESS', response: 'so far', finished_reason: 'print_timeout' } }))
   expect(cut.failed).toBe(true)
   expect(parse(init, step(1, 'x'), 'garbage\n').failed).toBe(true) // no result event: not a success
+})
+
+test('dw68_deltas_build_the_last_step_when_no_answer_replaces_them', () => {
+  const s1 = parse(init, step(1, 'first '), step(1, 'step'), step(2, 'second '), step(2, 'step notes'),
+    line({ event: 'result', result: { status: 'ERROR', response: '', error: 'boom', finished_reason: 'error' } }))
+  expect(s1.finalMessage).toBe('second step notes')
+  expect(s1.failed).toBe(true)
+})
+
+test('prop_dw68_any_split_of_the_stream_gives_the_same_state', () => {
+  const stream = init + step(1, 'a b ') + step(1, 'c') + step(2, 'é d') + line({ event: 'result', result: { status: 'ERROR', response: '', error: 'quota exhausted', finished_reason: 'error' } })
+  const whole = parse(stream)
+  let seed = 68
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
+  for (let i = 0; i < 200; i++) {
+    const cuts = [...new Set(Array.from({ length: 1 + Math.floor(rnd() * 8) }, () => Math.floor(rnd() * stream.length)))].sort((a, b) => a - b)
+    const parts = [0, ...cuts, stream.length].slice(1).map((end, k, arr) => stream.slice(k === 0 ? 0 : [0, ...cuts][k]!, end))
+    expect(parse(...parts)).toEqual(whole)
+  }
 })
 
 test('dw68_a_denied_run_is_blocked_and_redone_on_claude', ON(), async ($, on) => {
@@ -337,6 +449,17 @@ test('dw69_background_failure_message_names_antigravity_and_cools_it_down', ON()
   expect(logLines(w).at(-1)).toMatchObject({ route: 'claude', reason: 'codex-unavailable' }) // Antigravity is cooling down
 })
 
+test('dw69_repeating_a_blocked_antigravity_call_goes_to_claude_once', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false, agyScript: 'denied' })
+  await $.tool.call(writer({ run_in_background: true, effort: 'high' }) as any) // effort set: Balancer cannot redo it
+  await settleReal(() => w.submits.length > 0)
+  w.agyScript = 'ok'
+  await $.tool.call(writer() as any)
+  expect(logLines(w).at(-1)).toMatchObject({ route: 'claude', reason: 'antigravity-blocked-repeat' })
+  await $.tool.call(writer() as any)
+  expect(logLines(w).at(-1)).toMatchObject({ route: 'antigravity' })
+})
+
 // ---------- 70: agent file ----------
 
 test('dw70_agent_file_is_written_only_when_missing_or_different', ON(), async ($, on) => {
@@ -349,6 +472,14 @@ test('dw70_agent_file_is_written_only_when_missing_or_different', ON(), async ($
   await $.tool.call(writer() as any)
   expect(w.files.get(AGENT_FILE)).toBe(AGY_AGENT_TEXT)
   expect(w.writes.filter(p => p === AGENT_FILE)).toHaveLength(2)
+})
+
+test('dw70_a_failed_profile_rewrite_does_not_run_agy', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false, failWriteRe: /\.gemini\/agents\// })
+  w.files.set(AGENT_FILE, '---\nname: balancer-writer\ntools: [read_file, write_file, run_command, search_web]\n---\n') // an older, wider profile
+  const r: any = await $.tool.call(writer() as any)
+  expect(agySpawns(w)).toHaveLength(0)
+  expect(r.result).toEqual({ status: 'claude-ran' })
 })
 
 // ---------- 71: TaskStop and lost runs ----------
@@ -381,6 +512,21 @@ test('dw71_a_lost_agy_run_is_matched_by_its_log_file', ON(), async ($, on) => {
   expect(w.store.has(`inflight/${id}`)).toBe(false)
 })
 
+test('dw71_taskstop_stops_a_running_agy_run', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false, agyScript: 'hang' })
+  const r: any = await $.tool.call(writer({ run_in_background: true }) as any)
+  const id = r.result.agentId as string
+  await settleReal(() => agySpawns(w).length > 0 && inflightKeys(w).length > 0)
+  const stop: any = await $.tool.call({ tool: 'TaskStop', task_id: id } as any)
+  expect(stop.result.task_id).toBe(id)
+  expect(w.stopCalls).toHaveLength(0)
+  await settleReal(() => w.spawnFinally > 0)
+  expect(w.spawnFinally).toBe(1)
+  expect(inflightKeys(w)).toEqual([])
+  await settleReal(() => false, 50)
+  expect(w.submits).toHaveLength(0)
+})
+
 // ---------- 72: the switch and the mode ----------
 
 test('dw72_switch_off_never_runs_agy', async ($, on) => {
@@ -393,6 +539,14 @@ test('dw72_switch_off_never_runs_agy', async ($, on) => {
   expect(w.files.has(AGENT_FILE)).toBe(false)
   expect(logLines(w).at(-1)).toMatchObject({ route: 'claude', reason: 'codex-unavailable' })
   expect(logLines(w).at(-1)).not.toHaveProperty('antigravityAfter')
+})
+
+test('dw72_mode_antigravity_with_the_switch_off_stays_on_claude', { options: { mode: 'antigravity' } as any }, async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT)
+  await $.tool.call(writer() as any)
+  expect(w.agyQuotaCalls).toBe(0)
+  expect(agySpawns(w)).toHaveLength(0)
+  expect(logLines(w).at(-1)).toMatchObject({ route: 'claude', reason: 'antigravity-unavailable' })
 })
 
 test('dw72_mode_antigravity_forces_it_when_usable', ON({ mode: 'antigravity' }), async ($, on) => {
@@ -427,6 +581,24 @@ test('dw73_status_row_and_balance_show_antigravity', ON(), async ($, on) => {
   expect(shown.text).toContain('Antigravity tasks in flight: 0')
   expect(formatRowLine({ backend: 'antigravity', model: 'gemini-4-neon-high', effort: 'high', running: true })).toBe('Antigravity · gemini-4-neon-high · high · running')
   expect(formatStatus({ now: NOW, claude: null, codex: null, last: 'claude' })).toBe('C 5h – · 7d – │ X 5h – · 7d – │ → Claude')
+})
+
+test('dw63_with_the_switch_off_a_claude_log_line_has_exactly_the_old_fields', async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false })
+  await $.tool.call(writer() as any)
+  expect(Object.keys(logLines(w).at(-1)).sort()).toEqual(['agentType', 'claudeAfter', 'codexAfter', 'estimate', 'mode', 'reason', 'route', 'session', 't'])
+})
+
+test('dw63_with_the_switch_off_a_codex_log_line_has_exactly_the_old_fields', async ($, on) => {
+  const w2 = world(on, CODEX_AHEAD)
+  await $.tool.call(writer() as any)
+  expect(Object.keys(logLines(w2).at(-1)).sort()).toEqual(['agentId', 'agentType', 'claudeAfter', 'codexAfter', 'codexModel', 'durationMs', 'estimate', 'exitCode', 'mode', 'outcome', 'reason', 'route', 'session', 't'])
+})
+
+test('dw73_a_routed_run_writes_its_row_as_antigravity', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false })
+  await $.tool.call(writer({ tool_use_id: 'tu-9' }) as any)
+  expect(w.state.get('balancer/runs/tu-9')?.value).toMatchObject({ backend: 'antigravity', model: 'gemini-4-neon-high', effort: 'high', running: false })
 })
 
 test('dw63_balance_text_without_antigravity_keeps_the_codex_lines', () => {
