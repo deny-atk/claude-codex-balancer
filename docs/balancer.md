@@ -76,7 +76,7 @@ Say Claude's after-score is 75, Codex's is 70 and Antigravity's is 93.75: Antigr
 
 **Model.** The agy model id comes from `antigravityModelMap` (default `fable=gemini-4-neon-xhigh,opus=gemini-4-neon-high,sonnet=gemini-4-neon-medium,haiku=gemini-4-hydrogen-high`), keyed by the call's `model`, else its agent file's `model`; a call with neither uses `antigravityModel` (default `gemini-4-neon-high`). That id is a floor. A requested effort (the call's `effort`, else its agent file's `effort`; `max` counts as `xhigh`) replaces the id's effort suffix only when it is higher: a Sonnet call asking for `high` runs on `gemini-4-neon-high`, the same call asking for `low` stays on `gemini-4-neon-medium`. An id without a `-low|-medium|-high|-xhigh` suffix is used as given. `--effort` is never passed. `excludedModels` still applies first, so with its default the `fable` entry is not used.
 
-**The run.** Balancer writes the agent profile `~/.gemini/agents/balancer-writer.md` (fixed text, rewritten when missing or different; if it cannot be written, `agy` is not started and the task falls back to Claude like a failed start) and starts, in the session's shell folder:
+**The run.** Balancer writes the agent profile `~/.gemini/agents/balancer-writer.md` (fixed text, rewritten when missing or different; if it cannot be written, `agy` is not started and the task falls back to Claude; as when `agy` is missing, one toast says Antigravity is not available and it stays off for the rest of the session) and starts, in the session's shell folder:
 
 ```
 /usr/bin/sandbox-exec -p <profile>

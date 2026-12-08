@@ -111,6 +111,24 @@ test('dw65_a_lower_fresh_reading_of_the_same_window_keeps_the_stored_figure', ON
   expect(r.readAt).toBeGreaterThan(stored.readAt)
 })
 
+test('dw65_two_runs_ending_together_keep_the_higher_reading', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false })
+  // Quota answers in call order: the first decision reads 10% used, then the two after-run reads 60% and 40%.
+  const answers = [{ five: 0.9, weekly: 0.9 }, { five: 0.4, weekly: 0.9 }, { five: 0.6, weekly: 0.9 }]
+  Object.defineProperty(w, 'agyQuota', { get: () => answers[Math.min(w.agyQuotaCalls, answers.length) - 1] })
+  // Both after-run reads start before either saves; the lower one answers only after the higher one is stored.
+  let thirdStarted!: () => void
+  const third = new Promise<void>(r => { thirdStarted = r })
+  w.agyQuotaHold = async n => {
+    if (n === 2) await third
+    if (n === 3) { thirdStarted(); await settleReal(() => (w.store.get('reading/antigravity') as any)?.fiveHour?.used === 60) }
+  }
+  await Promise.all([$.tool.call(writer() as any), $.tool.call(writer() as any)])
+  expect(agySpawns(w)).toHaveLength(2)
+  expect(w.agyQuotaCalls).toBe(3)
+  expect((w.store.get('reading/antigravity') as ProviderReading).fiveHour!.used).toBe(60)
+})
+
 test('dw65_each_window_merges_on_its_own', ON(), async ($, on) => {
   const stored = { ...reading({ fiveUsed: 40, fiveLeft: 4 * H, sevenUsed: 20, sevenLeft: 5 * D }), readAt: NOW - 20 * 60_000 }
   const w = world(on, { ...CLAUDE_TIGHT, 'reading/antigravity': stored }, { loggedIn: false, agyQuota: { five: 0.62, weekly: 0.7 } })
@@ -480,6 +498,10 @@ test('dw70_a_failed_profile_rewrite_does_not_run_agy', ON(), async ($, on) => {
   const r: any = await $.tool.call(writer() as any)
   expect(agySpawns(w)).toHaveLength(0)
   expect(r.result).toEqual({ status: 'claude-ran' })
+  // As with a missing agy: one toast, and Antigravity stays off for the rest of the session.
+  await $.tool.call(writer() as any)
+  expect(agySpawns(w)).toHaveLength(0)
+  expect(w.toasts.filter(t => t.includes('Antigravity is not available'))).toHaveLength(1)
 })
 
 // ---------- 71: TaskStop and lost runs ----------

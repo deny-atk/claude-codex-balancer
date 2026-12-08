@@ -111,6 +111,7 @@ export type World = {
   agyQuota: AgyQuota | null // what `agy -p /quota` reports; null = agy missing
   agyQuotaRaw?: string // printed instead, with exit 0: an answer that does not parse
   agyQuotaCalls: number
+  agyQuotaHold?: (call: number) => Promise<void> // awaited before the answer to that quota call (1-based)
   agyScript: AgyScript
   agyDenied: string // the action a 'denied' run names
 }
@@ -201,10 +202,11 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
     w.processCalls.push([...e.argv])
     if (a === 'rm') return { value: { exitCode: 0, stdout: '', stderr: '' } }
     if (a === 'agy' && b === '-p' && e.argv[2] === '/quota') {
-      w.agyQuotaCalls++
+      const n = ++w.agyQuotaCalls
       if (w.agyQuota === null) throw new Error('spawn agy ENOENT')
       if (w.agyQuotaRaw !== undefined) return { value: { exitCode: 0, stdout: w.agyQuotaRaw, stderr: '' } }
-      return { value: { exitCode: 0, stdout: agyQuotaJson(w.agyQuota) + '\n', stderr: '' } }
+      const value = { exitCode: 0, stdout: agyQuotaJson(w.agyQuota) + '\n', stderr: '' }
+      return w.agyQuotaHold ? w.agyQuotaHold(n).then(() => ({ value })) : { value }
     }
     if (a === 'codex' && b === 'login') { w.loginChecks++; if (w.loginThrows) throw new Error('spawn codex ENOENT'); return { value: { exitCode: w.loggedIn ? 0 : 1, stdout: '', stderr: '' } } }
     if (a === 'git' && b === 'rev-parse') {
