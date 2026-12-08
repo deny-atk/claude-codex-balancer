@@ -77,9 +77,9 @@ export const AGY_AGENT_TEXT = [
   '',
 ].join('\n')
 
-// Commands run in the terminal sandbox (`--sandbox`). agy 1.5.16 has no rule against leaving it: a command the model
-// reruns with `BypassSandbox` is approved by `command(*)` and runs with full access (probed 2026-12-08). The deny rules
-// cover URL tools and MCP only; agy ignores an `unsandboxed(...)` rule.
+// Commands are allowed; what they may write is set by the outer sandbox below, not by agy. agy's own `--sandbox` is
+// not used: the model can leave it with `BypassSandbox`, which `command(*)` approves, and it cannot start inside
+// another sandbox (probed with agy 1.5.16, 2026-12-08). The deny rules keep URL tools and MCP out.
 export const AGY_SETTINGS = {
   permissions: { allow: ['command(*)'], deny: ['read_url(*)', 'execute_url(*)', 'mcp(*)'] },
 }
@@ -98,12 +98,47 @@ export function agyPrompt(prompt: string, cwd: string, agent?: { type: string; b
   return PREAMBLE + '\n\n' + folder + '\n\n' + instructions + prompt
 }
 
+// ---------- outer sandbox (macOS sandbox-exec) ----------
+
+const sbplString = (p: string): string => {
+  if (/[\x00-\x1f]/.test(p)) throw new Error('path with a control character')
+  return `"${p.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
+/**
+ * The Seatbelt profile agy runs under: everything is allowed except writing files, which is allowed only in the run's
+ * folders, agy's own state folders and the temp folders. agy's settings, executables, updater, agent profiles and MCP
+ * config stay read-only, so a command cannot change what later agy runs may do. Reading and network stay open: agy
+ * needs its API, and a profile cannot tell agy from the commands it starts. The last matching rule wins.
+ */
+export function agyProfile(o: { writable: readonly string[]; home: string }): string {
+  const g = `${o.home}/.gemini`
+  const sub = (p: string) => `  (subpath ${sbplString(p)})`
+  return [
+    '(version 1)', '(allow default)', '(deny file-write*)',
+    '(allow file-write*',
+    ...[...new Set(o.writable)].map(sub),
+    sub(`${g}/antigravity-cli`), sub(`${g}/antigravity`), sub('/private/tmp'), sub('/private/var/folders'),
+    '  (literal "/dev/null")', '  (literal "/dev/ptmx")', '  (regex #"^/dev/tty")', '  (subpath "/dev/fd"))',
+    '(deny file-write*',
+    `  (literal ${sbplString(`${g}/antigravity-cli/settings.json`)})`,
+    ...['antigravity-cli/bin', 'antigravity-cli/builtin', 'antigravity-cli/updater', 'antigravity/bin', 'antigravity/lib', 'antigravity/builtin']
+      .map(d => sub(`${g}/${d}`)),
+    ')',
+    // agy writes this shim before each command it runs
+    `(allow file-write* (literal ${sbplString(`${g}/antigravity-cli/bin/agentapi`)}))`,
+    '',
+  ].join('\n')
+}
+
 export function buildAgyArgv(o: {
   model: string; prompt: string; cwd: string; addDirs: readonly string[]; logFile: string; agent?: { type: string; body: string }
+  writable: readonly string[]; home: string // for the outer sandbox: resolved run folders and the home folder
 }): string[] {
   return [
+    '/usr/bin/sandbox-exec', '-p', agyProfile({ writable: o.writable, home: o.home }),
     'agy', '-p', agyPrompt(o.prompt, o.cwd, o.agent), '--output-format', 'stream-json', '--disable-slash-commands',
-    '--agent', AGY_AGENT, '--mode', 'accept-edits', '--sandbox', '--settings', JSON.stringify(AGY_SETTINGS),
+    '--agent', AGY_AGENT, '--mode', 'accept-edits', '--settings', JSON.stringify(AGY_SETTINGS),
     '--model', o.model, ...o.addDirs.flatMap(d => ['--add-dir', d]), '--log-file', o.logFile,
   ]
 }

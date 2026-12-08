@@ -3,7 +3,7 @@
 import { test, expect } from 'claude-code/testing'
 import { formatBalance, formatRowLine, formatStatus } from '../hooks/balance'
 import { PREAMBLE } from '../hooks/codex'
-import { AGY_AGENT, AGY_AGENT_TEXT, AGY_PROMPT_MAX_BYTES, AGY_SETTINGS, agyModelFor, buildAgyArgv, createAgyParser, parseAgyQuota } from '../hooks/agy'
+import { AGY_AGENT, AGY_AGENT_TEXT, AGY_PROMPT_MAX_BYTES, AGY_SETTINGS, agyModelFor, agyProfile, buildAgyArgv, createAgyParser, parseAgyQuota } from '../hooks/agy'
 import { FIVE_HOUR_MS, SEVEN_DAY_MS, ZERO_COST, decide, score, type DecideInput, type ProviderReading, type WindowReading } from '../hooks/policy'
 import { register } from '../hooks/register'
 import {
@@ -13,8 +13,9 @@ import {
 const ON = (o: Record<string, unknown> = {}) => ({ options: { antigravity: true, ...o } as any })
 const AGENT_FILE = `${HOME}/.gemini/agents/balancer-writer.md`
 const writer = (over: Record<string, unknown> = {}) => agent({ subagent_type: 'general-purpose', ...over })
-const agySpawns = (w: { spawns: { argv: readonly string[]; cwd?: string }[] }) => w.spawns.filter(s => s.argv[0] === 'agy')
-const flagValue = (argv: readonly string[], flag: string) => argv[argv.indexOf(flag) + 1]
+// A run is `sandbox-exec -p <profile> agy ...`; flags are read from the agy part.
+const agySpawns = (w: { spawns: { argv: readonly string[]; cwd?: string }[] }) => w.spawns.filter(s => s.argv[3] === 'agy')
+const flagValue = (argv: readonly string[], flag: string) => { const a = argv.slice(argv.indexOf('agy')); return a[a.indexOf(flag) + 1] }
 // Claude tight and Codex logged out: an eligible call goes to Antigravity when it is on.
 const CLAUDE_TIGHT = { 'reading/claude': CODEX_AHEAD['reading/claude'] }
 
@@ -188,18 +189,19 @@ test('prop_dw67_the_level_is_never_below_the_floor_or_the_request', () => {
 })
 
 test('dw67_argv_has_the_writer_profile_and_no_danger_flag', () => {
-  const argv = buildAgyArgv({ model: 'gemini-4-neon-medium', prompt: 'do it', cwd: '/w', addDirs: ['/a', '/b'], logFile: '/d/runs/agy-1.agy.log' })
+  const argv = buildAgyArgv({ model: 'gemini-4-neon-medium', prompt: 'do it', cwd: '/w', addDirs: ['/a', '/b'], logFile: '/d/runs/agy-1.agy.log', writable: ['/w', '/a', '/b'], home: '/h' })
   const folder = 'The session folder is /w. Run every shell command with its working folder set to the session folder ' +
     'unless the brief names another, and resolve relative file paths against it.'
   expect(argv).toEqual([
+    '/usr/bin/sandbox-exec', '-p', agyProfile({ writable: ['/w', '/a', '/b'], home: '/h' }),
     'agy', '-p', PREAMBLE + '\n\n' + folder + '\n\ndo it', '--output-format', 'stream-json', '--disable-slash-commands',
-    '--agent', AGY_AGENT, '--mode', 'accept-edits', '--sandbox', '--settings', JSON.stringify(AGY_SETTINGS),
+    '--agent', AGY_AGENT, '--mode', 'accept-edits', '--settings', JSON.stringify(AGY_SETTINGS),
     '--model', 'gemini-4-neon-medium', '--add-dir', '/a', '--add-dir', '/b', '--log-file', '/d/runs/agy-1.agy.log',
   ])
   expect(AGY_SETTINGS).toEqual({ permissions: { allow: ['command(*)'], deny: ['read_url(*)', 'execute_url(*)', 'mcp(*)'] } })
   expect(AGY_AGENT_TEXT).toContain('tools: [read_file, write_file, edit_file, run_command]')
-  const withAgent = buildAgyArgv({ model: 'm', prompt: 'p', cwd: '/w', addDirs: [], logFile: '/l', agent: { type: 'impl', body: 'BODY' } })
-  expect(withAgent[2]).toBe(PREAMBLE + '\n\n' + folder + '\n\nInstructions for the impl agent you are acting as:\nBODY\n\np')
+  const withAgent = buildAgyArgv({ model: 'm', prompt: 'p', cwd: '/w', addDirs: [], logFile: '/l', writable: ['/w'], home: '/h', agent: { type: 'impl', body: 'BODY' } })
+  expect(withAgent[5]).toBe(PREAMBLE + '\n\n' + folder + '\n\nInstructions for the impl agent you are acting as:\nBODY\n\np')
 })
 
 test('dw67_a_routed_call_runs_agy_with_the_mapped_model', ON(), async ($, on) => {
@@ -226,6 +228,42 @@ test('dw67_read_only_big_or_overridden_calls_are_not_offered_to_antigravity', ON
   expect(agySpawns(w)).toHaveLength(0)
   expect(w.agentCalls).toHaveLength(4)
   expect(logLines(w).map(l => l.reason)).toEqual(['codex-unavailable', 'codex-unavailable', 'codex-unavailable', 'codex-unavailable'])
+})
+
+// ---------- 74: the outer sandbox ----------
+
+test('dw74_profile_allows_writes_only_in_the_work_folders_and_agys_own_state', () => {
+  const p = agyProfile({ writable: ['/w', '/a b'], home: '/h' })
+  expect(p.startsWith('(version 1)\n(allow default)\n(deny file-write*)\n')).toBe(true)
+  for (const d of ['/w', '/a b', '/h/.gemini/antigravity-cli', '/h/.gemini/antigravity', '/private/tmp', '/private/var/folders']) expect(p).toContain(`(subpath "${d}")`)
+  // agy's settings, executables and updater stay read-only, and so do its agent profiles and MCP config (no allow at all)
+  const denied = p.slice(p.lastIndexOf('(deny file-write*'))
+  for (const d of ['(literal "/h/.gemini/antigravity-cli/settings.json")', '(subpath "/h/.gemini/antigravity-cli/bin")', '(subpath "/h/.gemini/antigravity-cli/builtin")',
+    '(subpath "/h/.gemini/antigravity-cli/updater")', '(subpath "/h/.gemini/antigravity/bin")', '(subpath "/h/.gemini/antigravity/lib")', '(subpath "/h/.gemini/antigravity/builtin")']) expect(denied).toContain(d)
+  expect(p).not.toContain('/h/.gemini/agents')
+  expect(p).not.toContain('/h/.gemini/config')
+  expect(p).not.toContain('(subpath "/h")')
+  // the shim agy rewrites before every command is the one file in its bin folder that may change, and the last rule wins
+  expect(p.trimEnd().endsWith('(allow file-write* (literal "/h/.gemini/antigravity-cli/bin/agentapi"))')).toBe(true)
+})
+
+test('dw74_quotes_and_backslashes_in_paths_cannot_end_the_string', () => {
+  const p = agyProfile({ writable: ['/w/a"b\\c'], home: '/h' })
+  expect(p).toContain('(subpath "/w/a\\"b\\\\c")')
+  expect(() => agyProfile({ writable: ['/w/a\nb'], home: '/h' })).toThrow()
+})
+
+test('dw74_a_routed_run_is_wrapped_and_has_no_agy_sandbox_flag', ON(), async ($, on) => {
+  const w = world(on, CLAUDE_TIGHT, { loggedIn: false })
+  w.links.set(CWD, '/private/real/w') // the session folder reached through a link: the profile gets both spellings
+  w.dirs.add('/private/real/w')
+  await $.tool.call(writer() as any)
+  const [s] = agySpawns(w)
+  expect(s!.argv.slice(0, 2)).toEqual(['/usr/bin/sandbox-exec', '-p'])
+  expect(s!.argv[2]).toContain(`(subpath "${CWD}")`)
+  expect(s!.argv[2]).toContain('(subpath "/private/real/w")')
+  expect(s!.argv[2]).toContain(`(subpath "${HOME}/.gemini/antigravity-cli")`)
+  expect(s!.argv).not.toContain('--sandbox')
 })
 
 // ---------- 68: stream-json parser ----------
@@ -335,7 +373,7 @@ test('dw71_a_lost_agy_run_is_matched_by_its_log_file', ON(), async ($, on) => {
   await settleReal(() => w.submits.length > 0)
   const pattern = `agy .*--log-file .*/${id}\\.agy\\.log( |$)`
   // pgrep's POSIX regex lets `.` match the newlines inside the prompt argument; the `s` flag does the same here.
-  expect(new RegExp(pattern, 's').test(buildAgyArgv({ model: 'm', prompt: `brief naming ${id}.agy.log`, cwd: CWD, addDirs: [], logFile: `${DATA}/runs/${id}.agy.log` }).join(' '))).toBe(true)
+  expect(new RegExp(pattern, 's').test(buildAgyArgv({ model: 'm', prompt: `brief naming ${id}.agy.log`, cwd: CWD, addDirs: [], writable: [CWD], home: HOME, logFile: `${DATA}/runs/${id}.agy.log` }).join(' '))).toBe(true)
   expect(new RegExp(pattern, 's').test(`agy -p brief naming ${DATA}/runs/${id}.agy.log --model m`)).toBe(false) // a prompt naming the file is no match
   expect(w.processCalls.find(c => c[0] === 'pgrep')).toEqual(['pgrep', '-f', pattern])
   expect(w.processCalls.find(c => c[0] === 'pkill')).toEqual(['pkill', '-f', pattern])

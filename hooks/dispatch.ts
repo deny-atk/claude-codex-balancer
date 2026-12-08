@@ -423,10 +423,24 @@ async function ensureAgentFile($: EngineInterface): Promise<void> {
   if (text !== AGY_AGENT_TEXT) await $.fs.write(path, AGY_AGENT_TEXT)
 }
 
+const CONTROL_CHAR = /[\x00-\x1f]/
+
+// Seatbelt matches resolved paths, so each folder goes in as given and as resolved. Nothing here throws: an
+// unresolvable folder goes in as given, and one with a control character is left out (writes there then fail).
+async function sandboxPaths($: EngineInterface, dirs: readonly string[]): Promise<{ writable: string[]; home: string }> {
+  const real = async (p: string) => (await $.fs.stat(p, { resolve: true }).catch(() => undefined))?.realPath ?? p
+  const writable: string[] = []
+  for (const d of dirs) writable.push(d, await real(d))
+  for (let i = writable.length - 1; i >= 0; i--) if (CONTROL_CHAR.test(writable[i]!)) writable.splice(i, 1)
+  const home = (await $.env.get('HOME')) ?? ''
+  const realHome = home ? await real(home) : home
+  return { writable, home: CONTROL_CHAR.test(realHome) ? '' : realHome }
+}
+
 /** Whether Antigravity may take this call at all: switched on, a writing task, a prompt agy's argv can carry, and no
  * project profile of the same name that would replace Balancer's (agy prefers a workspace's `.agents/agents`). */
 async function agyOffered($: EngineInterface, st: State, sandbox: Sandbox, prompt: string, agent: Task['agent'], cwd: string): Promise<boolean> {
-  if (!st.opts.antigravity || sandbox === 'read-only') return false
+  if (!st.opts.antigravity || sandbox === 'read-only' || CONTROL_CHAR.test(cwd)) return false
   if (utf8Bytes(agyPrompt(prompt, cwd, agent)) > AGY_PROMPT_MAX_BYTES) return false
   for (const dir of new Set([cwd, await $.session.root()])) {
     try { if (typeof (await $.fs.read(`${dir}/.agents/agents/${AGY_AGENT}.md`)) === 'string') return false } catch { /* none */ }
@@ -890,8 +904,9 @@ async function runTask($: EngineInterface, st: State, c: Task, signal: AbortSign
     try { await $.fs.write(c.outFile, '') } catch { /* best effort */ }
     if (agy) {
       await quietly(() => ensureAgentFile($)) // a missing profile fails the run, which then falls back like any failure
+      const { writable, home } = await sandboxPaths($, [c.cwd, ...roots.addDirs])
       run = await runCodex($, {
-        argv: buildAgyArgv({ model: c.model!, prompt: c.prompt, cwd: c.cwd, addDirs: roots.addDirs, logFile: `${c.base}.agy.log`, ...(c.agent ? { agent: c.agent } : {}) }),
+        argv: buildAgyArgv({ model: c.model!, prompt: c.prompt, cwd: c.cwd, addDirs: roots.addDirs, logFile: `${c.base}.agy.log`, writable, home, ...(c.agent ? { agent: c.agent } : {}) }),
         cwd: c.cwd, timeoutMs: st.opts.taskTimeoutMs, signal, parser: createAgyParser,
       })
     } else {

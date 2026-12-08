@@ -249,7 +249,7 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
   on('process.spawn', async function* (_$: any, e: any, next: any) {
     w.spawns.push({ argv: e.argv, cwd: e.cwd })
     w.during?.()
-    if (e.argv[0] === 'agy') {
+    if (e.argv[0] === 'agy' || e.argv[3] === 'agy') {
       if (w.agyScript === 'missing') throw new Error('spawn agy ENOENT')
       const ev = (o: unknown) => ({ stream: 'stdout', text: JSON.stringify(o) + '\n' })
       const step = (text: string) => ev({ event: 'step_update', step_update: { conversation_id: CONV, step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: text } })
