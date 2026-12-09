@@ -7,17 +7,18 @@ import {
   nextTight, parseBalanceArgs, pushRecent, USAGE_LINE,
 } from './balance'
 import type { DecisionEntry, RowRun } from './balance'
+import { AGY_AGENT, AGY_AGENT_TEXT, AGY_PROMPT_MAX_BYTES, agyEffortOf, agyModelFor, agyPrompt, buildAgyArgv, createAgyParser } from './agy'
 import {
-  asyncLaunchedRecord, buildCodexArgv, buildFailureText, buildReport, changedSince, completedRecord,
+  asyncLaunchedRecord, BACKEND_NAME, buildCodexArgv, buildFailureText, buildReport, changedSince, completedRecord,
   codexModelFor, effortFor, gitSnapshot, modelExcluded, grantsFor, blockedReason, namedWorktrees, briefPaths, BRIEF_MAX_BYTES, utf8Bytes, parseGitRoots, parseWorktrees, projectKey, safeDirSyntax, newAgentId, parseEffortMap, partialBlock, runCodex, sandboxFor, taskStopRecord,
 } from './codex'
-import type { CodexRun, Sandbox } from './codex'
+import type { Backend, CodexRun, Sandbox } from './codex'
 import { decide, score, updateEstimate } from './policy'
-import type { Cost, Decision, Mode, PolicyConfig, ProviderReading } from './policy'
+import type { AntigravityInput, Cost, Decision, Mode, PolicyConfig, ProviderReading, ReasonCode, Route } from './policy'
 import type { Inflight } from './readings'
 import {
   addInflight, claudeFromUsage, codexAvailable, createReadingCache, currentCodexReading, expireLimit,
-  listInflight, loadEstimate, loadReading, mergeUsage, readCodexRollout, removeInflight, saveEstimate,
+  listInflight, loadEstimate, loadReading, mergeUsage, readAgyQuota, readCodexRollout, removeInflight, saveEstimate,
   saveReading, sumReserved,
 } from './readings'
 
@@ -29,11 +30,12 @@ const COOLDOWN_MS = 15 * MIN_MS
 const REPEAT_WINDOW_MS = 30 * MIN_MS // a blocked call's repeat goes to Claude within this time
 const RECHECK_UNAVAILABLE_MS = 10 * MIN_MS
 const CLAUDE_INFLIGHT = 'claude-inflight'
+const AGY_ESTIMATE = 'estimate-antigravity'
 // Well beyond the task timeout, so active runs keep their files.
 const RUN_FILE_MAX_AGE_MS = 7 * 24 * 60 * MIN_MS
 
 export type Opts = ReturnType<typeof readOptions>
-type Provider = 'claude' | 'codex'
+type Provider = 'claude' | 'codex' | 'antigravity'
 
 const num = (o: PluginOptions, k: string, d: number) => (typeof o[k] === 'number' ? (o[k] as number) : d)
 const str = (o: PluginOptions, k: string, d: string) => (typeof o[k] === 'string' ? (o[k] as string) : d)
@@ -41,7 +43,7 @@ const str = (o: PluginOptions, k: string, d: string) => (typeof o[k] === 'string
 export function readOptions(o: PluginOptions) {
   const mode = str(o, 'mode', 'auto')
   return {
-    mode: (['auto', 'claude', 'codex', 'off'].includes(mode) ? mode : 'auto') as Mode,
+    mode: (['auto', 'claude', 'codex', 'antigravity', 'off'].includes(mode) ? mode : 'auto') as Mode,
     config: {
       margin: num(o, 'margin', 5),
       ceilingFiveHour: num(o, 'ceilingFiveHour', 95),
@@ -59,6 +61,11 @@ export function readOptions(o: PluginOptions) {
     claudeCost: { fiveHour: num(o, 'claudeTaskCostFiveHour', 1), sevenDay: num(o, 'claudeTaskCostSevenDay', 0.2) } as Cost,
     maxResultChars: num(o, 'maxResultChars', 30000),
     nudge: o.nudge !== false,
+    // Off unless the person turns it on: with it off, no agy process runs and routing is the Claude/Codex one.
+    antigravity: o.antigravity === true,
+    maxConcurrentAntigravity: num(o, 'maxConcurrentAntigravity', 2),
+    agyModelMap: parseEffortMap(str(o, 'antigravityModelMap', 'fable=gemini-4-neon-xhigh,opus=gemini-4-neon-high,sonnet=gemini-4-neon-medium,haiku=gemini-4-hydrogen-high')),
+    agyModel: str(o, 'antigravityModel', 'gemini-4-neon-high'),
   }
 }
 
@@ -89,7 +96,8 @@ type Task = {
   noRedo?: 'effort' | 'mode' // set by the call but not carried by $.agent.spawn, so a blocked run is not redone
   agent?: { type: string; body: string } // a custom type's instructions, carried to Codex
   base: string // `<data>/runs/<agentId>`: the patch and partial notes go beside the other run files
-  estimate: Cost; codexBefore: ProviderReading | null
+  backend: Backend
+  estimate: Cost; before: ProviderReading | null // the backend's reading when the task was decided
   entry: DecisionEntry
   gitCwd?: string // set by runTask: the repository's top folder, where git paths are relative
   worktrees?: string[] // set by runTask: sibling worktrees the brief named, writable and in the change check
@@ -98,26 +106,29 @@ type Task = {
 type Settled =
   | { kind: 'ok'; report: string; durationMs: number }
   | { kind: 'aborted' }
-  | { kind: 'fail'; reason: string; changed: string[] | null; sandbox: Sandbox; saved: Saved }
+  | { kind: 'fail'; reason: string; changed: string[] | null; sandbox: Sandbox; saved: Saved; backend: Backend }
 
 // What a stopped run left behind besides edited files (item: work is saved when Codex hits a limit).
 type Saved = { patchPath?: string; untracked?: string[]; partial?: { text: string; path?: string }; resumeThreadId?: string }
 type RunRecord = Pick<Task, 'agentId' | 'sessionId' | 'description' | 'rowId' | 'sandbox' | 'outFile' | 'base' | 'type' | 'entry'> & {
   background: boolean; gitCwd: string; before: string[] | null; startedAt: number
   worktrees?: string[] // absent in records written before 0.2.12
+  backend?: 'antigravity' // absent: Codex
 }
 
 // A blocked Codex run that Balancer did not redo. The session's repeat of the call (same type, and the same description
 // or brief) goes to Claude once, so the task is not sent back to the sandbox that blocked it.
-type BlockedCall = { sessionId: string; type: string; description: string; prompt: string; until: number }
+type BlockedCall = { sessionId: string; type: string; description: string; prompt: string; until: number; backend: Backend }
 const sameDescription = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase()
 
-const failureText = (s: { reason: string; changed: string[] | null; sandbox: Sandbox; saved: Saved }) =>
-  buildFailureText({ reason: s.reason, changedFiles: s.changed, sandbox: s.sandbox, ...s.saved })
+const failureText = (s: { reason: string; changed: string[] | null; sandbox: Sandbox; saved: Saved; backend: Backend }) =>
+  buildFailureText({ reason: s.reason, changedFiles: s.changed, sandbox: s.sandbox, ...s.saved, backend: s.backend })
 
-const reasonOf = (r: CodexRun): string =>
+const MISSING: Record<Backend, string> = { codex: 'codex missing', antigravity: 'agy missing' }
+
+const reasonOf = (r: CodexRun, backend: Backend): string =>
   r.outcome === 'blocked' ? 'blocked'
-  : r.outcome === 'spawn-error' ? 'codex missing'
+  : r.outcome === 'spawn-error' ? MISSING[backend]
   : r.limitHit ? 'limit reached'
   : r.outcome === 'timeout' ? 'timeout'
   : r.exitCode !== null && r.exitCode !== 0 ? `exit ${r.exitCode}`
@@ -144,14 +155,20 @@ export function createState(options: PluginOptions) {
     cooldownUntil: 0,
     broken: false, // spawn failed: Codex is unusable for the rest of the session
     toasted: false,
-    lastRoute: undefined as Provider | undefined,
-    atCeiling: { claude: false, codex: false } as Record<Provider, boolean>,
+    lastRoute: undefined as Route | undefined,
+    atCeiling: { claude: false, codex: false, antigravity: false } as Record<Provider, boolean>,
     tight: false, // PRD 9 state claude-tight
     armed: false, // one reminder waits for the next prompt
     lastContextTokens: undefined as number | undefined,
     avail: undefined as { ok: boolean; at: number } | undefined,
     refreshing: false,
     dir: undefined as string | undefined,
+    // Antigravity, used only while opts.antigravity is on
+    agyCooldownUntil: 0,
+    agyBroken: false, // agy failed to start: unusable for the rest of the session
+    agyToasted: false,
+    agyAvail: undefined as { ok: boolean; at: number } | undefined,
+    agyRefreshing: false,
   }
 }
 
@@ -167,7 +184,7 @@ export async function pruneRuns($: EngineInterface, st: State): Promise<void> {
     const dir = `${await dataDir($, st)}/runs`
     const now = await $.clock.now()
     const paths = (await $.fs.list(dir))
-      .filter(e => e.kind === 'file' && !e.isLink && /^codex-[0-9a-f-]+\.(txt|last\.txt|full\.txt|partial\.txt|patch)$/.test(e.name) && now - e.mtimeMs > RUN_FILE_MAX_AGE_MS)
+      .filter(e => e.kind === 'file' && !e.isLink && /^(codex|agy)-[0-9a-f-]+\.(txt|last\.txt|full\.txt|partial\.txt|patch|agy\.log)$/.test(e.name) && now - e.mtimeMs > RUN_FILE_MAX_AGE_MS)
       .map(e => `${dir}/${e.name}`)
     if (paths.length) await $.process.run(['rm', '-f', '--', ...paths])
   } catch { /* Missing directories and cleanup failures do not prevent startup. */ }
@@ -185,13 +202,14 @@ async function lostRun($: EngineInterface, st: State, record: RunRecord, current
   // A reload kills the Codex child, but a killed Claude Code process leaves it running (seen live): stop it before the
   // change check. The pattern matches only a codex exec whose -o file is this run's, not a prompt naming its id.
   if (signal) await quietly(async () => {
-    const pattern = codexPattern(record.agentId)
+    const pattern = runPattern(record)
     const r = await $.process.run(['pkill', '-f', pattern])
     if (r.exitCode !== 0) return
     await $.clock.sleep(1000)
     await $.process.run(['pkill', '-KILL', '-f', pattern]) // one that ignored SIGTERM
   })
   if (!current) return { agentId: record.agentId }
+  const backend = record.backend ?? 'codex'
   let changed: string[] | null = []
   let notes = ''
   if (record.sandbox === 'workspace-write') {
@@ -204,10 +222,10 @@ async function lostRun($: EngineInterface, st: State, record: RunRecord, current
   if (changed === null) detail = ' The change check is unknown; do not re-run blindly.'
   else if (changed.length) {
     const saved = await saveWork($, { ...record, cwd: record.gitCwd }, {} as CodexRun, changed)
-    detail = ` ${failureText({ reason: 'lost', changed, sandbox: record.sandbox, saved })}`
+    detail = ` ${failureText({ reason: 'lost', changed, sandbox: record.sandbox, saved, backend })}`
   }
-  const text = `[balancer] Codex run "${record.description}" (${record.agentId}) ended without a result: Balancer was reloaded or restarted while it ran.` +
-    detail + (notes.trim() ? `\n\n${partialBlock('lost', notes)}` : '')
+  const text = `[balancer] ${BACKEND_NAME[backend]} run "${record.description}" (${record.agentId}) ended without a result: Balancer was reloaded or restarted while it ran.` +
+    detail + (notes.trim() ? `\n\n${partialBlock('lost', notes, backend)}` : '')
   return { agentId: record.agentId, text }
 }
 
@@ -216,6 +234,9 @@ async function dropRecord($: EngineInterface, agentId: string): Promise<void> {
 }
 
 const codexPattern = (agentId: string) => `codex exec .* -o .*/${agentId}\\.last\\.txt( |$)`
+// agy's prompt is an argument, so the match is on the run's own --log-file, which comes after it.
+const agyPattern = (agentId: string) => `agy .*--log-file .*/${agentId}\\.agy\\.log( |$)`
+const runPattern = (r: Pick<RunRecord, 'agentId' | 'backend'>) => (r.backend === 'antigravity' ? agyPattern : codexPattern)(r.agentId)
 
 // A Codex process is the child of the Claude process that started it; one whose Claude process died is adopted by
 // pid 1. A run still running under another live Claude process belongs to another open copy of this session (a resume
@@ -223,10 +244,10 @@ const codexPattern = (agentId: string) => `codex exec .* -o .*/${agentId}\\.last
 // native binary under its Node launcher) is judged by that parent. A running process whose parent cannot be read is
 // left alone too. Only 'orphaned' leads to a stop signal: with no process found (one may be about to start in another
 // copy) or a pgrep that cannot answer, the run is still reported lost but nothing is signalled.
-async function codexOwner($: EngineInterface, agentId: string): Promise<'elsewhere' | 'orphaned' | 'none' | 'unknown'> {
+async function codexOwner($: EngineInterface, pattern: string): Promise<'elsewhere' | 'orphaned' | 'none' | 'unknown'> {
   let pids: string[]
   try {
-    const r = await $.process.run(['pgrep', '-f', codexPattern(agentId)])
+    const r = await $.process.run(['pgrep', '-f', pattern])
     if (r.exitCode === 1) return 'none'
     if (r.exitCode !== 0) return 'unknown'
     pids = r.stdout.split(/\s+/).filter(Boolean)
@@ -283,7 +304,7 @@ async function findLost($: EngineInterface, st: State): Promise<Lost[]> {
         if (await launchEnded($, st, record, ended)) return dropRecord($, record.agentId)
         const current = record.sessionId === session
         if (!current && now - record.startedAt <= st.opts.taskTimeoutMs + 5 * MIN_MS) return
-        const owner = await codexOwner($, record.agentId)
+        const owner = await codexOwner($, runPattern(record))
         if (owner === 'elsewhere') return
         // Read both again: another instance may have finished the run since the log was read.
         if (!(await $.store.get(key))) return
@@ -355,11 +376,88 @@ async function refreshCodex($: EngineInterface, st: State): Promise<void> {
   }
 }
 
+// One `agy -p /quota` call both reads Antigravity's quota and shows that agy is installed and signed in. A failed call
+// makes it unavailable, said once, and it is asked again only after RECHECK_UNAVAILABLE_MS. A fresh stored reading is
+// reused once agy was seen working in this module; `force` reads again regardless (after a run, or on a refresh).
+async function agyState($: EngineInterface, st: State, now: number, force = false): Promise<{ available: boolean; reading: ProviderReading | null }> {
+  if (st.agyBroken) return { available: false, reading: null }
+  if (st.agyAvail && !st.agyAvail.ok && now - st.agyAvail.at < RECHECK_UNAVAILABLE_MS) return { available: false, reading: null }
+  const stored = await loadReading($, 'antigravity')
+  if (!force && st.agyAvail?.ok) {
+    const cached = st.cache.get('antigravity', now)
+    if (cached !== undefined) return { available: true, reading: cached ? expireLimit(cached, now) : null }
+    if (stored && now - stored.readAt < st.opts.staleAfterMs) return { available: true, reading: expireLimit(stored, now) }
+  }
+  const q = await readAgyQuota($, now)
+  st.agyAvail = { ok: q.ok, at: now }
+  if (!q.ok) {
+    await agyToastOnce($, st)
+    return { available: false, reading: null }
+  }
+  // The quota service answers from replicas a point or two apart: merged like Claude's, a flip never lowers the figure.
+  // Read, merge and write as one step, as for Claude: two reads in flight must not save over each other.
+  const merged = await st.measureQueue(async () => {
+    const m = mergeClaude(await loadReading($, 'antigravity'), q.reading, now)
+    if (m) await quietly(() => saveReading($, 'antigravity', m))
+    return m
+  })
+  st.cache.put('antigravity', merged, now)
+  return { available: true, reading: merged }
+}
+
+async function agyToastOnce($: EngineInterface, st: State): Promise<void> {
+  if (st.agyToasted) return
+  st.agyToasted = true
+  await quietly(() => $.ui.toast('Balancer: Antigravity is not available, subagents run elsewhere.'))
+}
+
+async function refreshAgy($: EngineInterface, st: State): Promise<void> {
+  if (st.agyRefreshing) return
+  st.agyRefreshing = true
+  try { await agyState($, st, await $.clock.now(), true) } catch { /* a failed refresh changes nothing */ } finally { st.agyRefreshing = false }
+}
+
+// agy reads its agent profiles from ~/.gemini/agents; the profile limits the run to file and sandboxed shell tools.
+// Throws when the profile cannot be written: agy would then run without it, or with an old one.
+async function ensureAgentFile($: EngineInterface): Promise<void> {
+  const home = await $.env.get('HOME')
+  if (!home) throw new Error('no HOME for the agy agent profile')
+  const path = `${home}/.gemini/agents/${AGY_AGENT}.md`
+  let text: unknown
+  try { text = await $.fs.read(path) } catch { /* missing */ }
+  if (text !== AGY_AGENT_TEXT) await $.fs.write(path, AGY_AGENT_TEXT)
+}
+
+const CONTROL_CHAR = /[\x00-\x1f]/
+
+// Seatbelt matches resolved paths, so each folder goes in as given and as resolved. Nothing here throws: an
+// unresolvable folder goes in as given, and one with a control character is left out (writes there then fail).
+async function sandboxPaths($: EngineInterface, dirs: readonly string[]): Promise<{ writable: string[]; home: string }> {
+  const real = async (p: string) => (await $.fs.stat(p, { resolve: true }).catch(() => undefined))?.realPath ?? p
+  const writable: string[] = []
+  for (const d of dirs) writable.push(d, await real(d))
+  for (let i = writable.length - 1; i >= 0; i--) if (CONTROL_CHAR.test(writable[i]!)) writable.splice(i, 1)
+  const home = (await $.env.get('HOME')) ?? ''
+  const realHome = home ? await real(home) : home
+  return { writable, home: CONTROL_CHAR.test(realHome) ? '' : realHome }
+}
+
+/** Whether Antigravity may take this call at all: switched on, a writing task, a prompt agy's argv can carry, and no
+ * project profile of the same name that would replace Balancer's (agy prefers a workspace's `.agents/agents`). */
+async function agyOffered($: EngineInterface, st: State, sandbox: Sandbox, prompt: string, agent: Task['agent'], cwd: string): Promise<boolean> {
+  if (!st.opts.antigravity || sandbox === 'read-only' || CONTROL_CHAR.test(cwd)) return false
+  if (utf8Bytes(agyPrompt(prompt, cwd, agent)) > AGY_PROMPT_MAX_BYTES) return false
+  for (const dir of new Set([cwd, await $.session.root()])) {
+    try { if (typeof (await $.fs.read(`${dir}/.agents/agents/${AGY_AGENT}.md`)) === 'string') return false } catch { /* none */ }
+  }
+  return true
+}
+
 // ---------- status, ceilings, nudge (PRD 10, 9) ----------
 
 // The reading the mod already holds: no process is run. A stale one still reads right (its passed resets count as zero).
-async function codexKnown($: EngineInterface, st: State, now: number): Promise<ProviderReading | null> {
-  const r = st.cache.get('codex', now) ?? (await loadReading($, 'codex'))
+async function codexKnown($: EngineInterface, st: State, now: number, p: 'codex' | 'antigravity' = 'codex'): Promise<ProviderReading | null> {
+  const r = st.cache.get(p, now) ?? (await loadReading($, p))
   return r ? expireLimit(r, now) : null
 }
 
@@ -374,10 +472,12 @@ async function observe($: EngineInterface, st: State, claudeIn?: ProviderReading
     const now = await $.clock.now()
     const claude = claudeIn !== undefined ? claudeIn : await claudeReading($, st, now)
     const codex = await codexKnown($, st, now)
-    await quietly(() => $.ui.status(formatStatus({ now, claude, codex, last: st.lastRoute })))
-    for (const [p, r] of [['claude', claude], ['codex', codex]] as const) {
+    const agy = st.opts.antigravity ? await codexKnown($, st, now, 'antigravity') : undefined
+    await quietly(() => $.ui.status(formatStatus({ now, claude, codex, last: st.lastRoute, ...(agy !== undefined ? { antigravity: agy } : {}) })))
+    const named = [['claude', 'Claude', claude], ['codex', 'Codex', codex], ...(agy !== undefined ? [['antigravity', 'Antigravity', agy] as const] : [])] as const
+    for (const [p, name, r] of named) {
       const hit = ceilingHit(r, now, st.opts.config)
-      if (hit && !st.atCeiling[p]) await quietly(() => $.ui.toast(ceilingText(p === 'claude' ? 'Claude' : 'Codex', hit)))
+      if (hit && !st.atCeiling[p]) await quietly(() => $.ui.toast(ceilingText(name, hit)))
       st.atCeiling[p] = hit !== null
     }
     if (st.opts.nudge) {
@@ -490,6 +590,68 @@ async function eligible($: EngineInterface, st: State, e: AgentCall): Promise<{ 
 
 // ---------- Agent hook ----------
 
+type Picked = { d: Decision; entry: DecisionEntry; agentId: string; before: ProviderReading | null; estimate: Cost }
+
+/** Reads every side, decides the route and takes the reservation. Run under `st.exclusive` only. */
+async function decideAndReserve($: EngineInterface, st: State, c: {
+  mode: Mode; type: string; model: string | undefined; sessionId: string; description: string; prompt: string; offerAgy: boolean
+}): Promise<Picked> {
+  const { mode, type, model, sessionId } = c
+  const now = await $.clock.now()
+  const wantCodex = mode === 'auto' || mode === 'codex'
+  const excluded = mode === 'claude' ? undefined
+    : st.opts.excluded.has(type) ? 'agent-excluded' as const
+    : modelExcluded(model, st.opts.excludedModels) ? 'model-excluded' as const : undefined
+  const repeat = !excluded && mode !== 'claude' ? takeRepeat(st, sessionId, type, c.description, c.prompt, now) : undefined
+  const claude = await claudeReading($, st, now)
+  const codex = wantCodex ? await codexReading($, st, now) : null
+  const usable = wantCodex && (await codexUsable($, st, now))
+  // Codex and Antigravity reservations share the store prefix; Antigravity's carry `backend`.
+  const all = mode !== 'claude' ? await listInflight($, now, st.opts.taskTimeoutMs) : []
+  const list = all.filter(r => r.backend !== 'antigravity')
+  const agyList = all.filter(r => r.backend === 'antigravity')
+  const estimate = await loadEstimate($, type)
+  const reserved = sumReserved(list)
+  const claudeReserved = sumReserved(await listInflight($, now, st.opts.taskTimeoutMs, CLAUDE_INFLIGHT))
+  let antigravity: AntigravityInput | undefined
+  if (c.offerAgy && !excluded && !repeat) {
+    const a = await agyState($, st, now)
+    antigravity = {
+      reading: a.reading, cost: await loadEstimate($, type, AGY_ESTIMATE), reserved: sumReserved(agyList), inflight: agyList.length,
+      maxConcurrent: st.opts.maxConcurrentAntigravity, available: a.available, cooling: mode === 'auto' && now < st.agyCooldownUntil,
+    }
+  }
+  const codexCooling = mode === 'auto' && now < st.cooldownUntil
+  const input = {
+    now, mode, config: st.opts.config, claude, codex, claudeCost: st.opts.claudeCost, codexCost: estimate,
+    reserved, claudeReserved, inflight: list.length, codexAvailable: usable,
+  }
+  let d: Decision
+  // With Antigravity in play, the Codex cooldown is one more reason decide skips Codex; without it, it decides alone.
+  if (excluded || repeat || (codexCooling && !antigravity)) {
+    d = {
+      route: 'claude', reason: excluded ?? repeat ?? 'codex-cooldown', refresh: false,
+      claudeAfter: score(claude, now, { fiveHour: st.opts.claudeCost.fiveHour + claudeReserved.fiveHour, sevenDay: st.opts.claudeCost.sevenDay + claudeReserved.sevenDay }),
+      codexAfter: score(codex, now, { fiveHour: reserved.fiveHour + estimate.fiveHour, sevenDay: reserved.sevenDay + estimate.sevenDay }),
+    }
+  } else d = decide(antigravity ? { ...input, codexCooling, antigravity } : input)
+  const onAgy = d.route === 'antigravity'
+  const cost = onAgy ? antigravity!.cost : estimate
+  const entry: DecisionEntry = {
+    t: now, session: sessionId, agentType: type, route: d.route, reason: d.reason,
+    claudeAfter: Math.round(d.claudeAfter * 10) / 10, codexAfter: Math.round(d.codexAfter * 10) / 10,
+    ...(d.antigravityAfter !== undefined ? { antigravityAfter: Math.round(d.antigravityAfter * 10) / 10 } : {}),
+    estimate: cost, mode,
+  }
+  const agentId = newAgentId(onAgy ? 'antigravity' : 'codex')
+  if (d.route === 'codex') await reserve($, { id: agentId, sessionId, startedAt: now, cost: estimate, agentType: type }, list)
+  else if (onAgy) await reserve($, { id: agentId, sessionId, startedAt: now, cost, agentType: type, backend: 'antigravity' }, agyList)
+  else {
+    await reserveClaude($, st, agentId, sessionId, type, now)
+  }
+  return { d, entry, agentId, before: onAgy ? antigravity!.reading : codex, estimate: cost }
+}
+
 export async function onAgent($: EngineInterface, st: State, e: AgentCall, next: Next<'tool.call', AgentCall>) {
   const mode = modeNow(st)
   if (mode === 'off') return next(e)
@@ -506,49 +668,18 @@ export async function onAgent($: EngineInterface, st: State, e: AgentCall, next:
   // (cc-plugin-sec-default) sends classic events and prompt.attachment past user plugins, so neither is hooked.
   const planMode = (e as { mode?: string }).mode === 'plan'
 
+  const sandbox = sandboxFor(e.subagent_type, planMode, def?.tools)
+  const agent = def ? { type, body: def.body } : undefined
+  const requestedEffort = (e as { effort?: string }).effort ?? (def ? codexEffort(def) : undefined)
+  const offerAgy = (mode === 'auto' || mode === 'antigravity') && (await agyOffered($, st, sandbox, e.prompt, agent, cwd))
+
   // Decide and reserve in one step: a second call starting now must see this call's reservation.
-  const picked = await st.exclusive(async () => {
-    const now = await $.clock.now()
-    const wantCodex = mode !== 'claude'
-    const claude = await claudeReading($, st, now)
-    const codex = wantCodex ? await codexReading($, st, now) : null
-    const usable = wantCodex && (await codexUsable($, st, now))
-    const list = wantCodex ? await listInflight($, now, st.opts.taskTimeoutMs) : []
-    const estimate = await loadEstimate($, type)
-    const reserved = sumReserved(list)
-    const claudeReserved = sumReserved(await listInflight($, now, st.opts.taskTimeoutMs, CLAUDE_INFLIGHT))
-    const input = {
-      now, mode, config: st.opts.config, claude, codex, claudeCost: st.opts.claudeCost, codexCost: estimate,
-      reserved, claudeReserved, inflight: list.length, codexAvailable: usable,
-    }
-    let d: Decision
-    const excluded = mode === 'claude' ? undefined
-      : st.opts.excluded.has(type) ? 'agent-excluded' as const
-      : modelExcluded(model, st.opts.excludedModels) ? 'model-excluded' as const : undefined
-    const repeat = !excluded && mode !== 'claude' && takeRepeat(st, sessionId, type, e.description, e.prompt, now)
-    if (excluded || repeat || (mode === 'auto' && now < st.cooldownUntil)) {
-      d = {
-        route: 'claude', reason: excluded ?? (repeat ? 'codex-blocked-repeat' as const : 'codex-cooldown'), refresh: false,
-        claudeAfter: score(claude, now, { fiveHour: st.opts.claudeCost.fiveHour + claudeReserved.fiveHour, sevenDay: st.opts.claudeCost.sevenDay + claudeReserved.sevenDay }),
-        codexAfter: score(codex, now, { fiveHour: reserved.fiveHour + estimate.fiveHour, sevenDay: reserved.sevenDay + estimate.sevenDay }),
-      }
-    } else d = decide(input)
-    const entry: DecisionEntry = {
-      t: now, session: sessionId, agentType: type, route: d.route, reason: d.reason,
-      claudeAfter: Math.round(d.claudeAfter * 10) / 10, codexAfter: Math.round(d.codexAfter * 10) / 10,
-      estimate, mode,
-    }
-    const agentId = newAgentId()
-    if (d.route === 'codex') await reserve($, { id: agentId, sessionId, startedAt: now, cost: estimate, agentType: type }, list)
-    else {
-      await reserveClaude($, st, agentId, sessionId, type, now)
-    }
-    return { d, entry, agentId, codex, estimate }
-  })
+  const picked = await st.exclusive(() => decideAndReserve($, st, { mode, type, model, sessionId, description: e.description, prompt: e.prompt, offerAgy }))
 
   pushRecent(st.recent, picked.entry)
   st.lastRoute = picked.d.route
   if (picked.d.refresh) void refreshCodex($, st)
+  if (picked.d.refreshAntigravity) void refreshAgy($, st)
   if (picked.d.route === 'claude') {
     return nextOnClaude($, st, picked.agentId, e, next, async () => {
       await writeLog($, st, picked.entry)
@@ -557,21 +688,24 @@ export async function onAgent($: EngineInterface, st: State, e: AgentCall, next:
   }
 
   const agentId = picked.agentId
-  const sandbox = sandboxFor(e.subagent_type, planMode, def?.tools)
+  const backend: Backend = picked.d.route
+  const agyModel = backend === 'antigravity' ? agyModelFor(model, st.opts.agyModelMap, st.opts.agyModel, requestedEffort) : undefined
   const task: Task = {
     agentId, sessionId, type, description: e.description, prompt: e.prompt, rowId: e.tool_use_id,
-    cwd, sandbox, effort: (def && codexEffort(def)) ?? effortFor(model, st.opts.effortMap),
+    cwd, sandbox, backend,
+    effort: agyModel !== undefined ? agyEffortOf(agyModel) : (def && codexEffort(def)) ?? effortFor(model, st.opts.effortMap),
     outFile: `${dd}/runs/${agentId}.last.txt`, base: `${dd}/runs/${agentId}`,
-    model: codexModelFor(model, st.opts.modelMap, st.opts.codexModel),
+    model: agyModel ?? codexModelFor(model, st.opts.modelMap, st.opts.codexModel),
     ...(e.model !== undefined ? { callModel: e.model } : {}),
     ...((e as { effort?: string }).effort !== undefined ? { noRedo: 'effort' as const } : (e as { mode?: string }).mode !== undefined ? { noRedo: 'mode' as const } : {}),
-    ...(def ? { agent: { type, body: def.body } } : {}),
-    estimate: picked.estimate, codexBefore: picked.codex, entry: picked.entry,
+    ...(agent ? { agent } : {}),
+    estimate: picked.estimate, before: picked.before, entry: picked.entry,
   }
 
-  task.entry.codexModel = task.model ?? 'default'
+  if (backend === 'antigravity') task.entry.antigravityModel = task.model
+  else task.entry.codexModel = task.model ?? 'default'
   task.entry.agentId = agentId
-  await setRun($, task.rowId, { model: task.model ?? 'default', effort: task.effort, running: true })
+  await setRun($, task.rowId, { model: task.model ?? 'default', effort: task.effort, running: true, ...rowBackend(task) })
   await observe($, st)
 
   // The 2.1.321 input type omits run_in_background; the model may still send it.
@@ -585,9 +719,9 @@ export async function onAgent($: EngineInterface, st: State, e: AgentCall, next:
     let s: Settled
     try {
     s = await done
-    await quietly(() => $.store.delete(`run/${agentId}`)) // Codex has ended; a reload during a Claude fallback is not a lost Codex run
+    await quietly(() => $.store.delete(`run/${agentId}`)) // the run has ended; a reload during a Claude fallback is not a lost run
     if (s.kind === 'ok') return { result: completedRecord({ agentId, text: s.report, prompt: e.prompt, durationMs: s.durationMs, agentType: type }) }
-    if (s.kind === 'aborted') return { deny: 'Balancer: the Codex run was interrupted' }
+    if (s.kind === 'aborted') return { deny: `Balancer: the ${BACKEND_NAME[backend]} run was interrupted` }
     if (s.sandbox === 'read-only' || (s.changed !== null && s.changed.length === 0)) {
       await fellBack($, st, task, s.reason)
       if (s.reason === 'blocked') await logRedo($, st, task)
@@ -712,8 +846,53 @@ async function snapshotAll($: EngineInterface, gitCwd: string, worktrees: readon
   return all
 }
 
+/** The backend's reading after a run: stored, taught to the estimate when no other task mixed in, marked limited on a
+ * limit, and the backend marked unusable when it could not start. */
+async function readAfterRun($: EngineInterface, st: State, c: Task, run: CodexRun, overlapped: boolean, now: number): Promise<ProviderReading | null> {
+  const agy = c.backend === 'antigravity'
+  let after: ProviderReading | null = null
+  const provider = agy ? 'antigravity' as const : 'codex' as const
+  // Only tasks on the same backend mix its usage delta.
+  const sameBackend = (r: Inflight) => (r.backend === 'antigravity') === agy
+  if (agy) {
+    if (run.outcome !== 'spawn-error') {
+      try { after = (await agyState($, st, now, true)).reading } catch { /* best effort */ }
+    }
+  } else if (run.threadId) {
+    try { after = await readCodexRollout($, now, run.threadId) } catch { /* best effort */ }
+    if (after) {
+      await quietly(() => saveReading($, 'codex', after!))
+      await quietly(() => st.cache.put('codex', after!, now))
+    }
+  }
+  if (after && run.outcome !== 'aborted') {
+    await quietly(async () => {
+      const others = (await listInflight($, now, st.opts.taskTimeoutMs)).filter(sameBackend).length > 0
+      await saveEstimate($, c.type, updateEstimate(c.estimate, c.before, after!, overlapped || others), agy ? AGY_ESTIMATE : undefined)
+    })
+  }
+  if (run.limitHit) {
+    const limit: ProviderReading = { ...(after ?? c.before ?? emptyReading(now)), readAt: now, limitReached: true }
+    await quietly(() => saveReading($, provider, limit))
+    await quietly(() => st.cache.put(provider, limit, now))
+  }
+  if (run.outcome === 'spawn-error') {
+    if (agy) {
+      st.agyBroken = true
+      await agyToastOnce($, st)
+    } else {
+      st.broken = true
+      await quietly(() => toastOnce($, st))
+    }
+  }
+  return after
+}
+
+const rowBackend = (c: Pick<Task, 'backend'>) => (c.backend === 'antigravity' ? { backend: 'antigravity' as const } : {})
+
 async function runTask($: EngineInterface, st: State, c: Task, signal: AbortSignal, fullTextPath: string, background: boolean): Promise<Settled> {
   const git = c.sandbox === 'workspace-write'
+  const agy = c.backend === 'antigravity'
   // nothing here may throw before the run owns its reservation
   const none = { gitCwd: c.cwd, addDirs: [] as string[], worktrees: [] as string[] }
   const roots = git ? await writableRoots($, st, c.cwd, c.prompt).catch(() => none) : none
@@ -724,18 +903,30 @@ async function runTask($: EngineInterface, st: State, c: Task, signal: AbortSign
   let overlapped = false
   try {
     if (git) before = await snapshotAll($, roots.gitCwd, roots.worktrees)
-    const record: RunRecord = { agentId: c.agentId, sessionId: c.sessionId, description: c.description, background, ...(c.rowId ? { rowId: c.rowId } : {}), sandbox: c.sandbox, gitCwd: roots.gitCwd, worktrees: roots.worktrees, before, outFile: c.outFile, base: c.base, startedAt: await $.clock.now(), type: c.type, entry: c.entry }
+    const record: RunRecord = { agentId: c.agentId, sessionId: c.sessionId, description: c.description, background, ...(c.rowId ? { rowId: c.rowId } : {}), sandbox: c.sandbox, gitCwd: roots.gitCwd, worktrees: roots.worktrees, before, outFile: c.outFile, base: c.base, startedAt: await $.clock.now(), type: c.type, entry: c.entry, ...rowBackend(c) }
     await quietly(() => $.store.set(`run/${c.agentId}`, record))
     // Codex does not create the folder of its -o file; $.fs.write makes missing parents.
     try { await $.fs.write(c.outFile, '') } catch { /* best effort */ }
-    const built = buildCodexArgv({
-      cwd: c.cwd, sandbox: c.sandbox, effort: c.effort, model: c.model,
-      outFile: c.outFile, prompt: c.prompt, addDirs: roots.addDirs, ...(c.agent ? { agent: c.agent } : {}),
-    })
-    run = await runCodex($, {
-      argv: built.argv, ...(built.input !== undefined ? { input: built.input } : {}),
-      cwd: c.cwd, timeoutMs: st.opts.taskTimeoutMs, signal,
-    })
+    if (agy) {
+      // Without its profile agy would run with its default tools, so the run stops here and falls back like a failed start.
+      const profiled = await ensureAgentFile($).then(() => true, () => false)
+      const { writable, home } = await sandboxPaths($, [c.cwd, ...roots.addDirs])
+      run = profiled
+        ? await runCodex($, {
+          argv: buildAgyArgv({ model: c.model!, prompt: c.prompt, cwd: c.cwd, addDirs: roots.addDirs, logFile: `${c.base}.agy.log`, writable, home, ...(c.agent ? { agent: c.agent } : {}) }),
+          cwd: c.cwd, timeoutMs: st.opts.taskTimeoutMs, signal, parser: createAgyParser,
+        })
+        : { outcome: 'spawn-error', exitCode: null, failureMessage: 'could not write the agy agent profile', limitHit: false, durationMs: 0 }
+    } else {
+      const built = buildCodexArgv({
+        cwd: c.cwd, sandbox: c.sandbox, effort: c.effort, model: c.model,
+        outFile: c.outFile, prompt: c.prompt, addDirs: roots.addDirs, ...(c.agent ? { agent: c.agent } : {}),
+      })
+      run = await runCodex($, {
+        argv: built.argv, ...(built.input !== undefined ? { input: built.input } : {}),
+        cwd: c.cwd, timeoutMs: st.opts.taskTimeoutMs, signal,
+      })
+    }
   } finally {
     try {
       // A task that started while another ran (or had another start under it) was marked when it reserved.
@@ -745,39 +936,17 @@ async function runTask($: EngineInterface, st: State, c: Task, signal: AbortSign
   }
 
   const now = await $.clock.now()
-  let after: ProviderReading | null = null
-  if (run.threadId) {
-    try { after = await readCodexRollout($, now, run.threadId) } catch { /* best effort */ }
-    if (after) {
-      await quietly(() => saveReading($, 'codex', after!))
-      await quietly(() => st.cache.put('codex', after!, now))
-      if (run.outcome !== 'aborted') {
-        await quietly(async () => {
-          const others = (await listInflight($, now, st.opts.taskTimeoutMs)).length > 0
-          await saveEstimate($, c.type, updateEstimate(c.estimate, c.codexBefore, after!, overlapped || others))
-        })
-      }
-    }
-  }
-  if (run.limitHit) {
-    const limit: ProviderReading = { ...(after ?? c.codexBefore ?? emptyReading(now)), readAt: now, limitReached: true }
-    await quietly(() => saveReading($, 'codex', limit))
-    await quietly(() => st.cache.put('codex', limit, now))
-  }
-  if (run.outcome === 'spawn-error') {
-    st.broken = true
-    await quietly(() => toastOnce($, st))
-  }
+  const after = await readAfterRun($, st, c, run, overlapped, now)
 
   c.entry.durationMs = run.durationMs
   c.entry.outcome = run.outcome
   if (run.exitCode !== null) c.entry.exitCode = run.exitCode
-  const delta = deltaOf(c.codexBefore, after)
+  const delta = deltaOf(c.before, after)
   if (delta) c.entry.delta = delta
   await quietly(() => writeLog($, st, c.entry))
 
   await quietly(() => setRun($, c.rowId, run.outcome === 'aborted' ? null : {
-    model: c.model ?? 'default', effort: c.effort, running: false, durationMs: run.durationMs, ...(delta ? { delta5h: delta.fiveHour } : {}),
+    model: c.model ?? 'default', effort: c.effort, running: false, durationMs: run.durationMs, ...(delta ? { delta5h: delta.fiveHour } : {}), ...rowBackend(c),
     ...(run.outcome === 'ok' && run.finalMessage !== undefined ? {} : { failed: true }),
   }))
   await quietly(() => observe($, st))
@@ -791,13 +960,13 @@ async function runTask($: EngineInterface, st: State, c: Task, signal: AbortSign
       kind: 'ok', durationMs: run.durationMs,
       report: buildReport({
         finalMessage: run.finalMessage, model: c.model, effort: c.effort, durationMs: run.durationMs, threadId: run.threadId,
-        maxResultChars: st.opts.maxResultChars, ...(cut ? { fullTextPath } : {}), gitStatus: afterGit, sandbox: c.sandbox,
+        maxResultChars: st.opts.maxResultChars, ...(cut ? { fullTextPath } : {}), gitStatus: afterGit, sandbox: c.sandbox, backend: c.backend,
       }),
     }
   }
-  const reason = reasonOf(run)
+  const reason = reasonOf(run, c.backend)
   const changed = git ? changedSince(before, afterGit) : []
-  return { kind: 'fail', reason, changed, sandbox: c.sandbox, saved: await saveWork($, c, run, changed) }
+  return { kind: 'fail', reason, changed, sandbox: c.sandbox, saved: await saveWork($, c, run, changed), backend: c.backend }
 }
 
 // Best effort, never throws: a failed write or git call changes nothing but what the text can name.
@@ -846,33 +1015,36 @@ async function saveWork($: EngineInterface, c: Pick<Task, 'base' | 'gitCwd' | 'c
 
 async function deliverBackground($: EngineInterface, st: State, c: Task, s: Settled, outputFile: string): Promise<void> {
   if (s.kind === 'aborted') return
+  const name = BACKEND_NAME[c.backend]
   let text: string
   if (s.kind === 'ok') {
     await quietly(() => $.fs.write(outputFile, s.report)) // the message below is the report's delivery
-    text = `[balancer] Background agent "${c.description}" (${c.agentId}) finished on Codex.\n\n${s.report}`
+    text = `[balancer] Background agent "${c.description}" (${c.agentId}) finished on ${name}.\n\n${s.report}`
   } else if (s.reason === 'blocked' && (s.sandbox === 'read-only' || (s.changed !== null && s.changed.length === 0))) {
-    // Nothing was changed, so the task is redone once on Claude: no cooldown, since Codex itself worked.
-    const notes = s.saved.partial ? partialBlock('blocked', s.saved.partial.text) : undefined
+    // Nothing was changed, so the task is redone once on Claude: no cooldown, since the backend itself worked.
+    const notes = s.saved.partial ? partialBlock('blocked', s.saved.partial.text, c.backend) : undefined
     const r = c.noRedo ? { failed: c.noRedo } : await startRedo($, st, c, notes)
     if (!('agentId' in r)) await quietly(() => armRepeat($, st, c))
     // Codex's own one-line reason, so the caller hears an objection (say, to its plan) directly, not only via the redo.
     const reason = s.saved.partial ? blockedReason(s.saved.partial.text) : undefined
-    const why = reason ? `Codex's reason: "${reason}". ` : ''
+    const why = reason ? `${name}'s reason: "${reason}". ` : ''
     // The engine delivers the redo's own report as its notification; this message only links it to the Codex id the model holds.
     text = 'agentId' in r
-      ? `[balancer] Codex reported "${c.description}" (${c.agentId}) blocked, nothing was changed. ${why}` +
+      ? `[balancer] ${name} reported "${c.description}" (${c.agentId}) blocked, nothing was changed. ${why}` +
         `Balancer is redoing it once on Claude as background agent ${r.agentId}; its report will come from that agent.`
       : c.noRedo
-      ? `[balancer] Codex reported "${c.description}" (${c.agentId}) blocked, nothing was changed. ${why}It was not redone on Claude ` +
+      ? `[balancer] ${name} reported "${c.description}" (${c.agentId}) blocked, nothing was changed. ${why}It was not redone on Claude ` +
         `because the call set ${c.noRedo}, which a redo started by Balancer cannot carry. ${AGAIN}` + (notes ? `\n\n${notes}` : '')
-      : `[balancer] Codex reported "${c.description}" (${c.agentId}) blocked, nothing was changed, and the Claude redo could not start (${r.failed}). ${why}${AGAIN}` +
+      : `[balancer] ${name} reported "${c.description}" (${c.agentId}) blocked, nothing was changed, and the Claude redo could not start (${r.failed}). ${why}${AGAIN}` +
         (notes ? `\n\n${notes}` : '')
   } else if (s.sandbox === 'read-only' || (s.changed !== null && s.changed.length === 0)) {
-    st.cooldownUntil = (await $.clock.now()) + COOLDOWN_MS
+    const until = (await $.clock.now()) + COOLDOWN_MS
+    if (c.backend === 'antigravity') st.agyCooldownUntil = until
+    else st.cooldownUntil = until
     await fellBack($, st, c, s.reason, true)
-    text = `[balancer] Codex could not run "${c.description}" (${s.reason}), nothing was changed, ` +
-      'delegate it again and it will run on Claude.' +
-      (s.saved.partial ? `\n\n${partialBlock(s.reason, s.saved.partial.text)}\nPut them in the new brief if they help.` : '')
+    text = `[balancer] ${name} could not run "${c.description}" (${s.reason}), nothing was changed, ` +
+      `delegate it again and it will run ${c.backend === 'antigravity' ? 'elsewhere' : 'on Claude'}.` +
+      (s.saved.partial ? `\n\n${partialBlock(s.reason, s.saved.partial.text, c.backend)}\nPut them in the new brief if they help.` : '')
   } else {
     if (s.reason === 'blocked') await quietly(() => armRepeat($, st, c))
     text = `[balancer] Background agent "${c.description}" (${c.agentId}): ` +
@@ -889,22 +1061,25 @@ async function armRepeat($: EngineInterface, st: State, c: Task): Promise<void> 
   // One armed entry per call: a second blocked run of the same call does not move a second repeat.
   st.blockedCalls = st.blockedCalls.filter(b => b.until > now &&
     !(b.sessionId === c.sessionId && b.type === c.type && b.description === description && b.prompt === c.prompt))
-  st.blockedCalls.push({ sessionId: c.sessionId, type: c.type, description: sameDescription(c.description), prompt: c.prompt, until: now + REPEAT_WINDOW_MS })
+  st.blockedCalls.push({ sessionId: c.sessionId, type: c.type, description: sameDescription(c.description), prompt: c.prompt, until: now + REPEAT_WINDOW_MS, backend: c.backend })
 }
 
-/** True, once, for the session's repeat of a blocked call that was not redone. */
-function takeRepeat(st: State, sessionId: string, type: string, description: string, prompt: string, now: number): boolean {
+/** Once, for the session's repeat of a blocked call that was not redone: the reason it goes to Claude. */
+function takeRepeat(st: State, sessionId: string, type: string, description: string, prompt: string, now: number): ReasonCode | undefined {
   const i = st.blockedCalls.findIndex(b => b.until > now && b.sessionId === sessionId && b.type === type &&
     (b.description === sameDescription(description) || b.prompt === prompt))
-  if (i < 0) return false
-  st.blockedCalls.splice(i, 1)
-  return true
+  if (i < 0) return undefined
+  const [b] = st.blockedCalls.splice(i, 1)
+  return b!.backend === 'antigravity' ? 'antigravity-blocked-repeat' : 'codex-blocked-repeat'
 }
 
-// The decision log's line for a redo: the Codex entry's numbers, now routed to Claude.
+// The decision log's line for a redo: the outside entry's numbers, now routed to Claude.
 async function logRedo($: EngineInterface, st: State, c: Task): Promise<void> {
-  const { session, agentType, claudeAfter, codexAfter, estimate, mode } = c.entry
-  const entry: DecisionEntry = { t: await $.clock.now(), session, agentType, route: 'claude', reason: 'codex-blocked', claudeAfter, codexAfter, estimate, mode }
+  const { session, agentType, claudeAfter, codexAfter, antigravityAfter, estimate, mode } = c.entry
+  const entry: DecisionEntry = {
+    t: await $.clock.now(), session, agentType, route: 'claude', reason: c.backend === 'antigravity' ? 'antigravity-blocked' : 'codex-blocked',
+    claudeAfter, codexAfter, ...(antigravityAfter !== undefined ? { antigravityAfter } : {}), estimate, mode,
+  }
   pushRecent(st.recent, entry)
   await writeLog($, st, entry)
 }
@@ -929,16 +1104,17 @@ async function startRedo($: EngineInterface, st: State, c: Task, notes: string |
     return { failed: String((err as { message?: unknown })?.message ?? err).slice(0, 200) }
   }
   await logRedo($, st, c)
-  await quietly(() => $.ui.toast('Balancer: Codex reported blocked, redoing the task on Claude.'))
+  await quietly(() => $.ui.toast(`Balancer: ${BACKEND_NAME[c.backend]} reported blocked, redoing the task on Claude.`))
   return { agentId }
 }
 
-// A failure that put the task back on Claude: the row loses its Codex line, and the person is told (once, spawn errors already were).
+// A failure that put the task back on Claude: the row loses its outside line, and the person is told (once, spawn errors already were).
 async function fellBack($: EngineInterface, st: State, c: Task, reason: string, cooling = false): Promise<void> {
   await setRun($, c.rowId, null)
-  if (reason === 'codex missing') return
+  if (reason === MISSING[c.backend]) return
+  const later = c.backend === 'antigravity' ? 'subagents skip Antigravity for the next 15 minutes.' : 'subagents run on Claude for the next 15 minutes.'
   await quietly(() => $.ui.toast(
-    `Balancer: Codex failed (${reason}), ${cooling ? 'subagents run on Claude for the next 15 minutes.' : 'the task ran on Claude.'}`,
+    `Balancer: ${BACKEND_NAME[c.backend]} failed (${reason}), ${cooling ? later : 'the task ran on Claude.'}`,
   ))
 }
 
@@ -950,21 +1126,22 @@ export async function onTaskStop($: EngineInterface, st: State, e: TaskStopCall,
   if (id === undefined) return next(e)
   if (!run) {
     const record = await $.store.get(`run/${id}`) as RunRecord | undefined
+    const name = BACKEND_NAME[record?.agentId === id ? record.backend ?? 'codex' : id.startsWith('agy-') ? 'antigravity' : 'codex']
     if (record?.agentId === id && record.sessionId !== await $.session.id()) {
-      return { deny: `Balancer: Codex run ${id} belongs to another session; only that session can stop it.` }
+      return { deny: `Balancer: ${name} run ${id} belongs to another session; only that session can stop it.` }
     }
     if (record?.agentId === id && !st.reconciling.has(id) && await launchEnded($, st, record)) {
       await dropRecord($, id)
-      return { deny: `Balancer: Codex run ${id} is not running; it already ended. Its result, if any, was delivered as a message.` }
+      return { deny: `Balancer: ${name} run ${id} is not running; it already ended. Its result, if any, was delivered as a message.` }
     }
-    const owner = record?.agentId === id ? await codexOwner($, id) : 'none'
+    const owner = record?.agentId === id ? await codexOwner($, runPattern(record)) : 'none'
     if (owner === 'elsewhere') {
-      return { deny: `Balancer: Codex run ${id} is running in another open copy of this session; only that copy can stop it.` }
+      return { deny: `Balancer: ${name} run ${id} is running in another open copy of this session; only that copy can stop it.` }
     }
     // Read both again: another instance may have finished the run during the process check.
     if (record?.agentId === id && !st.reconciling.has(id) && (!(await $.store.get(`run/${id}`)) || await launchEnded($, st, record))) {
       await dropRecord($, id)
-      return { deny: `Balancer: Codex run ${id} is not running; it already ended. Its result, if any, was delivered as a message.` }
+      return { deny: `Balancer: ${name} run ${id} is not running; it already ended. Its result, if any, was delivered as a message.` }
     }
     if (record?.agentId === id && !st.reconciling.has(id)) {
       // The run died with an earlier module instance; the answer itself tells the model, so no prompt is submitted.
@@ -973,7 +1150,7 @@ export async function onTaskStop($: EngineInterface, st: State, e: TaskStopCall,
       const stopped = taskStopRecord({ taskId: id, description: record.description })
       return { result: lost.text ? { ...stopped, message: lost.text } : stopped }
     }
-    if (id.startsWith('codex-')) return { deny: `Balancer: Codex run ${id} is not running; it already ended. Its result, if any, was delivered as a message.` }
+    if (id.startsWith('codex-') || id.startsWith('agy-')) return { deny: `Balancer: ${name} run ${id} is not running; it already ended. Its result, if any, was delivered as a message.` }
     return next(e)
   }
   run.ac.abort()
@@ -1056,18 +1233,25 @@ export async function onMeasure($: EngineInterface, st: State, e: SessionMeasure
 
 export async function onBalance($: EngineInterface, st: State, args: string): Promise<{ text: string }> {
   const a = parseBalanceArgs(args)
-  if (a.kind === 'usage') return { text: USAGE_LINE }
+  if (a.kind === 'usage') return { text: st.opts.antigravity ? USAGE_LINE : USAGE_LINE.replace('|antigravity', '') }
   if (a.kind === 'set') {
     st.sessionMode = a.mode
     return { text: `Balancer mode is now ${a.mode} for this session.` }
   }
   const now = await $.clock.now()
+  const all = await listInflight($, now, st.opts.taskTimeoutMs)
+  let antigravity: Parameters<typeof formatBalance>[0]['antigravity']
+  if (st.opts.antigravity) {
+    const a = await agyState($, st, now)
+    antigravity = { reading: a.reading, available: a.available, cooldownUntil: st.agyCooldownUntil, inflight: all.filter(r => r.backend === 'antigravity') }
+  }
   return {
     text: formatBalance({
       now, mode: modeNow(st), modeFromCommand: st.sessionMode !== undefined,
       claude: await claudeReading($, st, now), codex: await codexReading($, st, now),
       codexAvailable: await codexUsable($, st, now), cooldownUntil: st.cooldownUntil,
-      inflight: await listInflight($, now, st.opts.taskTimeoutMs), recent: await recentDecisions($, st),
+      inflight: all.filter(r => r.backend !== 'antigravity'), recent: await recentDecisions($, st),
+      ...(antigravity ? { antigravity } : {}),
     }),
   }
 }
@@ -1108,7 +1292,8 @@ export async function onCodexCommand($: EngineInterface, st: State, args: string
     const codex = await codexReading($, st, now)
     const estimate = await loadEstimate($, type)
     const agentId = newAgentId()
-    await reserve($, { id: agentId, sessionId, startedAt: now, cost: estimate, agentType: type }, await listInflight($, now, st.opts.taskTimeoutMs))
+    const others = (await listInflight($, now, st.opts.taskTimeoutMs)).filter(r => r.backend !== 'antigravity')
+    await reserve($, { id: agentId, sessionId, startedAt: now, cost: estimate, agentType: type }, others)
     const entry: DecisionEntry = {
       t: now, session: sessionId, agentType: type, route: 'codex', reason: 'mode-codex',
       codexModel: st.opts.codexModel || 'default',
@@ -1122,8 +1307,8 @@ export async function onCodexCommand($: EngineInterface, st: State, args: string
   const { agentId } = picked
   const c: Task = {
     agentId, sessionId, type, description: '/codex', prompt: task, cwd, sandbox: 'workspace-write', effort: 'high',
-    model: st.opts.codexModel || undefined,
-    outFile: `${dd}/runs/${agentId}.last.txt`, base: `${dd}/runs/${agentId}`, estimate: picked.estimate, codexBefore: picked.codex,
+    model: st.opts.codexModel || undefined, backend: 'codex',
+    outFile: `${dd}/runs/${agentId}.last.txt`, base: `${dd}/runs/${agentId}`, estimate: picked.estimate, before: picked.codex,
     entry: { ...picked.entry, agentId },
   }
   // Registered like a background run so that ending the session stops it.

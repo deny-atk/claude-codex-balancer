@@ -1,8 +1,9 @@
 // Decision log and /balance text. Pure functions: no engine calls, so the engine-call scan has nothing to trace here.
 import type { Inflight } from './readings'
-import { formatDuration } from './codex'
+import { BACKEND_NAME, formatDuration } from './codex'
+import type { Backend } from './codex'
 import { effectiveWindow, runway, score, FIVE_HOUR_MS, SEVEN_DAY_MS } from './policy'
-import type { Cost, Mode, PolicyConfig, ProviderReading, ReasonCode, WindowReading } from './policy'
+import type { Cost, Mode, PolicyConfig, ProviderReading, ReasonCode, Route, WindowReading } from './policy'
 
 export const LOG_MAX_LINES = 2000
 export const RECENT_MAX = 5
@@ -12,14 +13,16 @@ export type DecisionEntry = {
   t: number
   session: string
   agentType: string
-  route: 'claude' | 'codex'
+  route: Route
   reason: ReasonCode
   claudeAfter: number
   codexAfter: number
+  antigravityAfter?: number // only while Antigravity is switched on and offered the call
   estimate: Cost
   mode: Mode
   codexModel?: string
-  agentId?: string // a Codex run's id: tells which launch an outcome belongs to
+  antigravityModel?: string
+  agentId?: string // an outside run's id: tells which launch an outcome belongs to
   durationMs?: number
   outcome?: string
   exitCode?: number
@@ -52,7 +55,7 @@ export function lastDecisions(text: string, max = RECENT_MAX): DecisionEntry[] {
       if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
         const d = v as Record<string, unknown>
         if (typeof d.t === 'number' && Number.isFinite(d.t) && typeof d.agentType === 'string' &&
-            typeof d.reason === 'string' && (d.route === 'claude' || d.route === 'codex') &&
+            typeof d.reason === 'string' && (d.route === 'claude' || d.route === 'codex' || d.route === 'antigravity') &&
             typeof d.claudeAfter === 'number' && typeof d.codexAfter === 'number') out.push(d as DecisionEntry)
       }
     } catch { /* skip */ }
@@ -79,11 +82,11 @@ export type BalanceArgs = { kind: 'show' } | { kind: 'set'; mode: Mode } | { kin
 export function parseBalanceArgs(args: string): BalanceArgs {
   const a = args.trim().toLowerCase()
   if (a === '') return { kind: 'show' }
-  if (a === 'auto' || a === 'claude' || a === 'codex' || a === 'off') return { kind: 'set', mode: a }
+  if (a === 'auto' || a === 'claude' || a === 'codex' || a === 'antigravity' || a === 'off') return { kind: 'set', mode: a }
   return { kind: 'usage' }
 }
 
-export const USAGE_LINE = 'Usage: /balance [auto|claude|codex|off]'
+export const USAGE_LINE = 'Usage: /balance [auto|claude|codex|antigravity|off]'
 
 // ---------- /balance text ----------
 
@@ -117,17 +120,27 @@ export function formatBalance(i: {
   claude: ProviderReading | null; codex: ProviderReading | null
   codexAvailable: boolean; cooldownUntil: number
   inflight: readonly Inflight[]; recent: readonly DecisionEntry[]
+  // present only while the global switch is on
+  antigravity?: { reading: ProviderReading | null; available: boolean; cooldownUntil: number; inflight: readonly Inflight[] }
 }): string {
   const out: string[] = []
   out.push(`Balancer mode: ${i.mode}${i.modeFromCommand ? ' (set with /balance for this session)' : ''}`)
   out.push(...providerLines('Claude', i.claude, i.now))
   out.push(...providerLines('Codex', i.codex, i.now))
-  const cooling = i.cooldownUntil > i.now
-  out.push(`Codex: ${i.codexAvailable ? 'available' : 'not available'}${cooling ? `, cooling down ${fmtIn(i.cooldownUntil - i.now)} more (routes to Claude)` : ''}`)
-  if (i.inflight.length === 0) out.push('Codex tasks in flight: 0')
-  else {
-    const parts = i.inflight.map(r => `${r.agentType} ${fmtIn(i.now - r.startedAt)}`)
-    out.push(`Codex tasks in flight: ${i.inflight.length} (${parts.join(', ')})`)
+  // A cooling Codex sends its calls to Claude; a cooling Antigravity leaves them to Claude and Codex.
+  const backendLines = (name: string, available: boolean, cooldownUntil: number, inflight: readonly Inflight[], goes: string) => {
+    const cooling = cooldownUntil > i.now
+    out.push(`${name}: ${available ? 'available' : 'not available'}${cooling ? `, cooling down ${fmtIn(cooldownUntil - i.now)} more (${goes})` : ''}`)
+    if (inflight.length === 0) out.push(`${name} tasks in flight: 0`)
+    else {
+      const parts = inflight.map(r => `${r.agentType} ${fmtIn(i.now - r.startedAt)}`)
+      out.push(`${name} tasks in flight: ${inflight.length} (${parts.join(', ')})`)
+    }
+  }
+  backendLines('Codex', i.codexAvailable, i.cooldownUntil, i.inflight, 'routes to Claude')
+  if (i.antigravity) {
+    out.push(...providerLines('Antigravity', i.antigravity.reading, i.now))
+    backendLines('Antigravity', i.antigravity.available, i.antigravity.cooldownUntil, i.antigravity.inflight, 'routes elsewhere')
   }
   if (i.recent.length === 0) out.push('Last decisions: none yet')
   else {
@@ -146,20 +159,30 @@ function usedText(w: WindowReading | null, lengthMs: number, now: number): strin
 const providerStatus = (tag: string, r: ProviderReading | null, now: number) =>
   `${tag} 5h ${usedText(r?.fiveHour ?? null, FIVE_HOUR_MS, now)} · 7d ${usedText(r?.sevenDay ?? null, SEVEN_DAY_MS, now)}`
 
-/** `C 5h 62 · 7d 55 │ X 5h 20 · 7d 46 │ → Claude`: effective used %, `–` when unknown; the route only after a decision. */
+const ROUTE_TEXT: Record<Route, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Gemini' }
+
+/**
+ * `C 5h 62 · 7d 55 │ X 5h 20 · 7d 46 │ → Claude`: effective used %, `–` when unknown; the route only after a decision.
+ * `G` (Antigravity's Gemini quota) shows only while the switch is on (`antigravity` given, a null reading included).
+ */
 export function formatStatus(i: {
-  now: number; claude: ProviderReading | null; codex: ProviderReading | null; last: 'claude' | 'codex' | undefined
+  now: number; claude: ProviderReading | null; codex: ProviderReading | null; last: Route | undefined
+  antigravity?: ProviderReading | null
 }): string {
   const parts = [providerStatus('C', i.claude, i.now), providerStatus('X', i.codex, i.now)]
-  if (i.last) parts.push(`→ ${i.last === 'codex' ? 'Codex' : 'Claude'}`)
+  if (i.antigravity !== undefined) parts.push(providerStatus('G', i.antigravity, i.now))
+  if (i.last) parts.push(`→ ${ROUTE_TEXT[i.last]}`)
   return parts.join(' │ ')
 }
 
-/** What the mod keeps per Codex run, keyed by tool_use_id, so the row can draw (the `$.state` value of types/index.d.ts). */
-export type RowRun = { model?: string; effort: string; running: boolean; durationMs?: number; delta5h?: number; failed?: boolean }
+/** What the mod keeps per outside run, keyed by tool_use_id, so the row can draw (the `$.state` value of types/index.d.ts). */
+export type RowRun = {
+  model?: string; effort: string; running: boolean; durationMs?: number; delta5h?: number; failed?: boolean
+  backend?: Backend // absent: Codex
+}
 
 export function formatRowLine(r: RowRun): string {
-  const parts = ['Codex', ...(r.model !== undefined ? [r.model] : []), r.effort]
+  const parts = [BACKEND_NAME[r.backend ?? 'codex'], ...(r.model !== undefined ? [r.model] : []), r.effort]
   if (r.running) parts.push('running')
   else {
     parts.push(formatDuration(r.durationMs ?? 0))

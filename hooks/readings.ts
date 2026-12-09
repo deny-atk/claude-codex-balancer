@@ -1,8 +1,12 @@
 import type { EngineInterface } from 'claude-code'
+import { parseAgyQuota } from './agy'
 import type { Cost, ProviderReading, WindowReading } from './policy'
 
-export type Provider = 'claude' | 'codex'
-export type Inflight = { id: string; sessionId: string; startedAt: number; cost: Cost; agentType: string; overlapped?: boolean }
+export type Provider = 'claude' | 'codex' | 'antigravity'
+// `backend` is absent on Codex reservations (and on all written before Antigravity existed).
+export type Inflight = {
+  id: string; sessionId: string; startedAt: number; cost: Cost; agentType: string; overlapped?: boolean; backend?: 'antigravity'
+}
 
 const MIN_MS = 60_000
 const TAIL_BYTES = '65536'
@@ -98,7 +102,8 @@ function mergeWindow(a: WindowReading | null, b: WindowReading | null): WindowRe
   return a.resetsAt > b.resetsAt ? a : b
 }
 
-/** Claude's reading from two sources (stored, live), window by window; see mergeWindow. */
+/** Two readings of one provider (stored, live), window by window; see mergeWindow. Antigravity's quota is served by
+ * replicas whose figures differ slightly, so its readings merge the same way. */
 export function mergeUsage(a: ProviderReading | null, b: ProviderReading | null): ProviderReading | null {
   if (!a || !b) return a ?? b
   return {
@@ -180,6 +185,20 @@ export async function codexAvailable($: EngineInterface): Promise<boolean> {
   }
 }
 
+// ---------- engine-facing: Antigravity ----------
+
+/** `ok` false when agy is missing, not signed in or fails; a reading only when its output parses. */
+export async function readAgyQuota($: EngineInterface, now: number): Promise<{ ok: boolean; reading: ProviderReading | null }> {
+  try {
+    const r = await $.process.run(['agy', '-p', '/quota', '--output-format', 'json'], { timeoutMs: 30000 })
+    // An answer without a Gemini reading means agy changed its output or answered for another account: unavailable.
+    const reading = r.exitCode === 0 ? parseAgyQuota(r.stdout, now) : null
+    return { ok: reading !== null, reading }
+  } catch {
+    return { ok: false, reading: null }
+  }
+}
+
 // ---------- store layer ----------
 
 const isReading = (v: unknown): v is ProviderReading => isObj(v) && typeof v.readAt === 'number' && typeof v.limitReached === 'boolean'
@@ -193,12 +212,13 @@ export function saveReading($: EngineInterface, provider: Provider, r: ProviderR
   return $.store.set(`reading/${provider}`, r)
 }
 
-export async function loadEstimate($: EngineInterface, agentType: string): Promise<Cost> {
-  const v = await $.store.get(`estimate/${agentType}`)
+// Antigravity's estimates live under `estimate-antigravity/`, apart from Codex's: the same task costs each a different share.
+export async function loadEstimate($: EngineInterface, agentType: string, prefix = 'estimate'): Promise<Cost> {
+  const v = await $.store.get(`${prefix}/${agentType}`)
   return isCost(v) ? v : { fiveHour: 5, sevenDay: 1 }
 }
-export function saveEstimate($: EngineInterface, agentType: string, c: Cost) {
-  return $.store.set(`estimate/${agentType}`, c)
+export function saveEstimate($: EngineInterface, agentType: string, c: Cost, prefix = 'estimate') {
+  return $.store.set(`${prefix}/${agentType}`, c)
 }
 
 export function addInflight($: EngineInterface, rec: Inflight, prefix = 'inflight') {

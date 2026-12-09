@@ -58,6 +58,40 @@ Claude-routed tasks reserve the configured Claude cost under `claude-inflight/<i
 
 The Codex estimate is an exponentially weighted average (alpha 0.3) per subagent type and window, seeded at 5 points (5h) and 1 point (7d). A sample is the change in `used` across a run. It counts only if both readings belong to the same window instance (reset times within 60 seconds), no other Balancer task overlapped, and the change is not negative. A task counts as overlapped when another Codex task was running at any moment of its run, including one that started and ended inside it. Each reservation carries an `overlapped` flag: a task that reserves while others run sets it on its own record and on every other record in flight, and at its end a run reads its own flag. Say task A starts, task B starts and finishes inside A, and A finishes with usage up 10 points: A's flag was set when B reserved, so neither run changes the estimate. An aborted run adds no sample.
 
+## Antigravity (optional third backend)
+
+With the option `antigravity` set to `true`, Balancer can also hand an eligible call to Google's Antigravity CLI, `agy`. The option is off by default and has one global scope: when on, it applies in every project, and each brief sent to `agy` goes to Google, a third processor, and is kept by `agy` as a conversation under `~/.gemini/antigravity-cli/conversations`. With it off, no `agy` process runs, no Antigravity key is written, and routing, log lines, status line and `/balance` text are those of the Claude/Codex balancer.
+
+**Which calls it may take.** Every rule of What it routes applies, including the `.claude/balancer.json` opt-out. On top of those, a call is offered to Antigravity only when:
+
+- it is a writing task: Explore calls, plan mode and agent files whose tools cannot edit stay between Claude and Codex, because an `agy` agent without a shell tool cannot list or search files, and its shell tool cannot be made read-only;
+- the prompt `agy` would get (preamble, session-folder line, agent instructions and brief) is at most 900 KB, since it travels as one argument;
+- neither the shell folder nor the session root has `.agents/agents/balancer-writer.md`, a project profile that could replace Balancer's.
+
+**How it is decided.** Antigravity gets its own reading, cost estimate, reservations and checks, the same way Codex does: not available (the quota command fails), `limitReached`, `maxConcurrentAntigravity` tasks in flight, a window at or above a ceiling with reservations and this task added, or its own 15-minute cooldown after a background failure. In `auto`, Balancer takes the outside backends that pass their checks, picks the one with the higher after-score (a tie goes to Codex), and sends the task there when that score beats Claude's by `margin`; otherwise Claude. When Claude is at a ceiling, the best open outside backend takes it. When no open backend has a reading yet, the call stays on Claude (reason `no-codex-reading`, or `no-antigravity-reading` when only Antigravity was open) and the missing reading is refreshed. When neither outside backend can take the call, the reason is Codex's, as before. Mode `antigravity` sends every call Antigravity is offered to it when it passes its checks, else to Claude with the failing check as reason (`antigravity-unavailable`, `-limit`, `-concurrency`, `-ceiling`, `-cooldown`).
+
+Say Claude's after-score is 75, Codex's is 70 and Antigravity's is 93.75: Antigravity leads Claude by more than 5, so the task goes there (reason `antigravity-ahead`). With Codex at 93.75 as well, the tie goes to Codex.
+
+**Reading.** `agy -p /quota --output-format json` prints quota groups; Balancer reads only the Gemini group (bucket ids starting `gemini-`). For each bucket, used = 100 × (1 − `remaining_fraction`), clamped to 0..100; `window` `5h` and `weekly` map to the two windows, other windows are ignored. A reset time of 1970, or an unused bucket whose reset is about one window ahead, counts as no reset known. A bucket with nothing left marks the reading limited. The quota service answers from replicas whose figures differ by a point or two, so a new reading is merged with the stored one window by window, as Claude's are: within one window the higher figure wins. The reading is stored as `reading/antigravity` and is read again when older than `staleAfterMinutes`, after each Antigravity run, and when a decision found none. The same call tells whether `agy` works: if it fails, or exits 0 without a Gemini group Balancer can read, Antigravity is unavailable, one toast says so, and it is asked again only after 10 minutes.
+
+**Model.** The agy model id comes from `antigravityModelMap` (default `fable=gemini-4-neon-xhigh,opus=gemini-4-neon-high,sonnet=gemini-4-neon-medium,haiku=gemini-4-hydrogen-high`), keyed by the call's `model`, else its agent file's `model`; a call with neither uses `antigravityModel` (default `gemini-4-neon-high`). That id is a floor. A requested effort (the call's `effort`, else its agent file's `effort`; `max` counts as `xhigh`) replaces the id's effort suffix only when it is higher: a Sonnet call asking for `high` runs on `gemini-4-neon-high`, the same call asking for `low` stays on `gemini-4-neon-medium`. An id without a `-low|-medium|-high|-xhigh` suffix is used as given. `--effort` is never passed. `excludedModels` still applies first, so with its default the `fable` entry is not used.
+
+**The run.** Balancer writes the agent profile `~/.gemini/agents/balancer-writer.md` (fixed text, rewritten when missing or different; if it cannot be written, `agy` is not started and the task falls back to Claude; as when `agy` is missing, one toast says Antigravity is not available and it stays off for the rest of the session) and starts, in the session's shell folder:
+
+```
+/usr/bin/sandbox-exec -p <profile>
+  agy -p <preamble + session-folder line + agent instructions + brief> --output-format stream-json
+  --disable-slash-commands --agent balancer-writer --mode accept-edits
+  --settings '{"permissions":{"allow":["command(*)"],"deny":["read_url(*)","execute_url(*)","mcp(*)"]}}'
+  --model <id> [--add-dir <folder>]... --log-file <data folder>/runs/<agentId>.agy.log
+```
+
+The agent profile's `tools: [read_file, write_file, edit_file, run_command]` is what keeps web search, URL reading, subagents, scheduling and messaging out; agy adds its own `manage_task`.
+
+What the run may write is set by macOS's sandbox (`sandbox-exec`, the Seatbelt mechanism Codex's own sandbox uses), around the whole `agy` process and every command it starts. The profile allows everything except file writes, and allows writes only in: the shell folder and each `--add-dir` folder (each as given and as resolved through links), agy's state folders `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`, `/private/tmp`, `/private/var/folders`, and the terminal devices. Inside agy's state folders, `antigravity-cli/settings.json` and the `bin`, `builtin`, `updater` and `lib` folders stay read-only, except the `antigravity-cli/bin/agentapi` shim agy rewrites before each command. `~/.gemini/agents` and `~/.gemini/config` (agent profiles, MCP and plugin config) are read-only, so a command cannot change what later agy runs may do. agy's own `--sandbox` is not used: the model can leave it by rerunning a command with `BypassSandbox`, which `command(*)` approves, and it cannot start inside another sandbox. A session folder with a control character in its name is not offered to Antigravity, and an extra folder with one is left out of the writable list. `--add-dir` gets the same folders as a Codex run (Writable folders). agy lists those folders ahead of the shell folder, and a command whose working folder the model leaves out runs in the first of them, so the prompt names the session folder and asks the model to run commands there. That line is an instruction, not something agy enforces. No danger flag is passed.
+
+The `--output-format stream-json` events give the conversation id (`init`), the last message (`step_update` text deltas, so a run that stops part-way still has notes) and the outcome (`result`). A run is `ok` with exit 0, `status SUCCESS`, no `finished_reason` and a message that is not marked blocked. A `BLOCKED:` first line, or a denied permission with no answer, is `blocked` (the latter reads `BLOCKED: agy denied the <action> permission`). Anything else is `failed`; an error text that mentions quota, rate or usage limit, exhausted or credits also marks the reading limited. After the run, everything is the Codex path with Antigravity's name in the texts: change check, saved patch and notes, fallback to Claude, background message, blocked redo, repeat rule, 15-minute cooldown (Antigravity's own), and the lost-run check. The report starts `[balancer] Ran on Antigravity (model <id>, effort <suffix>, <time>, conversation <first 4>…)`, and a run stopped by a limit names `agy -r <conversation id>` to continue it. Run ids start `agy-`; reservations are `inflight/<id>` keys with `backend: "antigravity"`, and lost runs are matched with `pgrep -f "agy .*--log-file .*/<id>\.agy\.log( |$)"`. Antigravity's cost estimates are kept apart from Codex's, under `estimate-antigravity/<agent type>`.
+
 ## Foreground and background
 
 Claude Code may send `run_in_background` with an Agent call. The engine's own default applies when it is absent, and Balancer treats absent like true.
@@ -201,13 +235,13 @@ The file keeps the last 2000 lines. The file system API has no append, so each w
 
 ## User interface
 
-Status entry, refreshed on each `session.measure` and after each decision or run: `C 5h 62 · 7d 55 │ X 5h 20 · 7d 46 │ → Claude`. Figures are used percent (a passed reset counts as 0, `–` means unknown). The route part appears after the first decision.
+Status entry, refreshed on each `session.measure` and after each decision or run: `C 5h 62 · 7d 55 │ X 5h 20 · 7d 46 │ → Claude`. Figures are used percent (a passed reset counts as 0, `–` means unknown). The route part appears after the first decision. With `antigravity` on, a `G` part shows Antigravity's Gemini quota and a call it took shows as `→ Gemini`: `C 5h 80 · 7d 80 │ X 5h – · 7d – │ G 5h 10 · 7d 10 │ → Gemini`.
 
-Tool row: under an Agent row that ran on Codex, one dim line. While running: `Codex · gpt-6.1-sol · high · running`. After: `Codex · gpt-6.1-sol · high · 2m13s · +4 pts 5h`, with `failed` added on failure. Older stored rows without a model retain their previous format. The points show only when at least 1 and both readings were known. A task that fell back to Claude, or was stopped, has no line.
+Tool row: under an Agent row that ran on Codex, one dim line. While running: `Codex · gpt-6.1-sol · high · running` (`Antigravity · gemini-4-neon-high · high · running` for an Antigravity run). After: `Codex · gpt-6.1-sol · high · 2m13s · +4 pts 5h`, with `failed` added on failure. Older stored rows without a model retain their previous format. The points show only when at least 1 and both readings were known. A task that fell back to Claude, or was stopped, has no line.
 
 Toasts, only for: a provider crossing a ceiling (once per crossing), Codex becoming unusable (once per session, whether the binary is missing or not logged in at the check before routing, or a launch failed), and a Codex failure that fell back to Claude.
 
-`/balance` prints the mode (and whether `/balance` set it), each provider's score, window use, reset time and runway, whether Codex is available (and any cooldown), tasks in flight, and the last 5 decisions, read from `decisions.jsonl` (so they include earlier sessions, and a Codex run shows once it has ended; blank, unparsable or invalid decision lines are skipped, and this session's own list is used if the file cannot be read). `/balance auto|claude|codex|off` sets the mode for this session, overriding the option.
+`/balance` prints the mode (and whether `/balance` set it), each provider's score, window use, reset time and runway, whether Codex is available (and any cooldown), tasks in flight, and the last 5 decisions, read from `decisions.jsonl` (so they include earlier sessions, and a Codex run shows once it has ended; blank, unparsable or invalid decision lines are skipped, and this session's own list is used if the file cannot be read). `/balance auto|claude|codex|off` sets the mode for this session, overriding the option. With `antigravity` on, `/balance` also prints Antigravity's score, windows, availability, cooldown and tasks in flight, and accepts `/balance antigravity`.
 
 `/codex <task>` runs the text as a Codex task (`workspace-write`, effort `high`) and prints the report or the failure text. It uses non-empty `codexModel`, otherwise no `-m`, independently of `modelMap`. It makes no Claude model call and works while Claude is limited. It makes no routing decision, but it takes a reservation, is logged, and ends with the session. It refuses in mode `off`, in an opted-out project, and when Codex is unavailable.
 
@@ -223,7 +257,7 @@ Set in the manifest's `userConfig`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `auto` | `auto`, `claude`, `codex` or `off` |
+| `mode` | `auto` | `auto`, `claude`, `codex`, `antigravity` or `off` |
 | `margin` | 5 | Runway points Codex must lead by |
 | `ceilingFiveHour` | 95 | Do not route to a provider at or above this 5-hour use |
 | `ceilingSevenDay` | 97 | Same, weekly |
@@ -240,8 +274,12 @@ Set in the manifest's `userConfig`.
 | `claudeTaskCostSevenDay` | 0.2 | Points of the weekly window per Claude task |
 | `maxResultChars` | 30000 | Cap on the returned report |
 | `nudge` | true | Delegation nudge on or off |
+| `antigravity` | false | Also route eligible writing calls to `agy` (see Antigravity). Global: applies in every project |
+| `maxConcurrentAntigravity` | 2 | Antigravity tasks at once, across all sessions |
+| `antigravityModelMap` | `fable=gemini-4-neon-xhigh,opus=gemini-4-neon-high,sonnet=gemini-4-neon-medium,haiku=gemini-4-hydrogen-high` | Agent `model` to the lowest agy model id; a higher requested effort raises its suffix |
+| `antigravityModel` | `gemini-4-neon-high` | agy model id for calls whose model is not in the map |
 
-Routing to Codex is on in every project. A brief sent to Codex goes to OpenAI, a different processor from Anthropic, so a project with private inputs should opt out: put `{ "codex": false }` in `.claude/balancer.json` in the project root. A missing or unparseable file does not opt out. The opt-out also stops `/codex`.
+Routing to Codex is on in every project; routing to Antigravity is off until `antigravity` is set, and then it is on in every project too, with no per-project switch of its own. A brief sent to Codex goes to OpenAI, a different processor from Anthropic, so a project with private inputs should opt out: put `{ "codex": false }` in `.claude/balancer.json` in the project root. A missing or unparseable file does not opt out. The opt-out also stops `/codex`.
 
 ## Writable folders
 
@@ -263,9 +301,9 @@ A missing or unparseable file grants nothing. Repeated separators in grants are 
 
 ## Data folders
 
-- Data folder: `$CLAUDE_CONFIG_DIR/plugins/data/balancer/`, or `$HOME/.claude/plugins/data/balancer/` when that variable is unset. It holds `decisions.jsonl`, the optional `writable-dirs.json` (see Writable folders) and `runs/` with, per run, `<agentId>.txt` (the background output file, or the full text of a cut foreground report), `<agentId>.full.txt` (full text of a cut background report) and `<agentId>.last.txt` (Codex's own last-message file; Balancer writes it empty first, because Codex does not create the `runs/` folder).
-- On session start, matching Codex run files older than seven days are pruned from `runs/`; missing folders and cleanup failures are ignored.
-- Shared store (the engine's per-plugin JSON file): `reading/claude`, `reading/codex`, `estimate/<agent type>`, `inflight/<id>`, `claude-inflight/<id>`. Writes are last-write-wins, one key per item.
+- Data folder: `$CLAUDE_CONFIG_DIR/plugins/data/balancer/`, or `$HOME/.claude/plugins/data/balancer/` when that variable is unset. It holds `decisions.jsonl`, the optional `writable-dirs.json` (see Writable folders) and `runs/` with, per run, `<agentId>.agy.log` (agy's own log for an Antigravity run; it held no prompt or command text in the runs checked), `<agentId>.txt` (the background output file, or the full text of a cut foreground report), `<agentId>.full.txt` (full text of a cut background report) and `<agentId>.last.txt` (Codex's own last-message file; Balancer writes it empty first, because Codex does not create the `runs/` folder).
+- On session start, matching Codex and Antigravity run files older than seven days are pruned from `runs/`; missing folders and cleanup failures are ignored.
+- Shared store (the engine's per-plugin JSON file): `reading/claude`, `reading/codex`, `reading/antigravity`, `estimate/<agent type>`, `estimate-antigravity/<agent type>`, `inflight/<id>`, `claude-inflight/<id>`. Writes are last-write-wins, one key per item.
 
 ## Developing and checking
 
@@ -279,7 +317,7 @@ claude plugin test .
 
 `tsc` needs the engine's own types laid in `.claude-plugin/types/claude-code/index.d.ts` (untracked, copied from the Claude Code build in use). The API reference is that file; grep it for the name at hand. `plugin validate` is the authority on what loads, and it follows `$` calls through imported functions as long as `$` and `on` are spelled literally.
 
-Tests are `test/*.test.ts(x)`, with the Done-when number in the name (`dw3_...`). The test kit has no host processes, so Codex is stubbed with the tests' own `process.run` and `process.spawn` hooks that emit canned `codex exec --json` events and a canned rollout tail. No test spends quota. Property tests use a small seeded generator.
+Tests are `test/*.test.ts(x)`, with the Done-when number in the name (`dw3_...`). The test kit has no host processes, so Codex and `agy` are stubbed with the tests' own `process.run` and `process.spawn` hooks that emit canned `codex exec --json` events, a canned rollout tail, canned `agy` stream-json events and a canned `/quota` answer. No test spends quota. Property tests use a small seeded generator.
 
 ## Current limitations
 
@@ -302,5 +340,10 @@ Tests are `test/*.test.ts(x)`, with the Done-when number in the name (`dw3_...`)
 - Codex readings are whole points and can be minutes old. Margin, reservations and ceilings absorb this, so balance is approximate.
 - Codex's rollout format and app-server protocol are internal to Codex and may change. A reader that no longer parses yields no reading and routes to Claude.
 - Built and checked against Claude Code 2.1.321. `claude plugin validate` accepted the manifest and hooks on 2.1.301 too, but the mod was not run live there, and the manifest states no minimum version.
+- Antigravity runs only on macOS (`/usr/bin/sandbox-exec`); where it is missing the run fails to start and Antigravity is marked unusable for the session. Apple marks `sandbox-exec` deprecated, though it still ships and Codex relies on the same mechanism.
+- Commands in an Antigravity run can read anything the user can and have network access, unlike Codex's workspace-write runs, which have no network: one sandbox covers both agy and its commands, and agy needs its API. Only writes are confined.
+- Antigravity's session-folder line is an instruction to the model: `write_file` takes absolute paths only, and a shell command run without a working folder runs in the first `--add-dir` folder.
+- Which `balancer-writer` profile agy uses when both `~/.gemini/agents/` and a workspace `.agents/agents/` have one was not checked; calls with a workspace profile are not routed to Antigravity either way.
+- Not covered by automated tests: real `agy`, and whether the real engine allows the write to `~/.gemini/agents/` (a refused write, stubbed in the tests, keeps `agy` from starting and the task falls back to Claude).
 - Not covered by automated tests: real Codex, live command registration, a row redrawing when its state changes. The foreground interrupt is covered by calling the Agent hook directly with an abort signal over a hand-made `$` (the kit cannot abort a tool call), not through the kit's own tool-call path.
 - The test kit cannot import fast-check, so property tests use a hand-written seeded generator.

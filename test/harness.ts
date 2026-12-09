@@ -19,6 +19,23 @@ export const CLAUDE_MARK = { status: 'claude-ran' }
 export const CODEX_TEXT = 'CODEX-ANSWER-42'
 
 export type Script = 'ok' | 'fail' | 'limit' | 'missing' | 'hang' | 'gate'
+export type AgyScript = 'ok' | 'fail' | 'limit' | 'denied' | 'missing' | 'hang'
+export const CONV = '7c2e4b1a-0d3f-4e5a-9b8c-1d2e3f4a5b6c'
+/** One Gemini quota group as `agy -p /quota --output-format json` prints it; fractions are what is left. */
+export type AgyQuota = { five: number; fiveReset?: number; weekly: number; weeklyReset?: number }
+export const agyQuotaJson = (q: AgyQuota) => JSON.stringify({
+  conversation_id: '', status: 'SUCCESS', num_turns: 0,
+  command: { name: 'usage', data: { groups: [
+    { name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', window: 'weekly', remaining_fraction: q.weekly, reset_time: new Date(q.weeklyReset ?? NOW + 5 * D).toISOString() },
+      { id: 'gemini-5h', window: '5h', remaining_fraction: q.five, reset_time: new Date(q.fiveReset ?? NOW + 4 * H).toISOString() },
+    ] },
+    { name: 'Claude and GPT models', buckets: [
+      { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.1, reset_time: '1970-01-01T00:00:00Z' },
+      { id: '3p-5h', window: '5h', remaining_fraction: 0.1, reset_time: '1970-01-01T00:00:00Z' },
+    ] },
+  ] } },
+})
 
 export type World = {
   store: Map<string, unknown>
@@ -91,6 +108,12 @@ export type World = {
   compose: number // prompt.compose calls that reached the bottom
   commands: string[] // command.register names
   clock: { advance: (ms: number) => Promise<void> }
+  agyQuota: AgyQuota | null // what `agy -p /quota` reports; null = agy missing
+  agyQuotaRaw?: string // printed instead, with exit 0: an answer that does not parse
+  agyQuotaCalls: number
+  agyQuotaHold?: (call: number) => Promise<void> // awaited before the answer to that quota call (1-based)
+  agyScript: AgyScript
+  agyDenied: string // the action a 'denied' run names
 }
 
 export const SECTIONS = [{ id: 'core:one', text: 'ONE', scope: 'shared' }, { id: 'core:two', text: 'TWO', scope: 'session' }]
@@ -127,7 +150,8 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
     claudeResult: CLAUDE_MARK, processCalls: [], spawns: [], spawnFinally: 0, script: 'ok', finalText: CODEX_TEXT, failMessage: 'boom', cwdExists: true, root: CWD, loggedIn: true, loginThrows: false, work: new Map(), tracked: new Set(), diff: '', gitCalls: [], gitCwds: [], cwd: CWD, toplevel: CWD, commonDir: `${CWD}/.git`, dirs: new Set(), fileStats: new Set(), sizes: new Map(), links: new Map(), reads: [], ppids: new Map(),
     gate: undefined as any, openGate: () => {},
     git: [''], gitAt: new Map(), worktrees: '', worktreeCwds: [], diffAt: new Map(), lsFailAt: new Set(), sid: SID, rollout: null, usage: [], loginChecks: 0, failWrites: false, hashFail: new Set(), failStoreWrites: false,
-    statuses: [], contexts: [], state: new Map(), modelCalls: [], toolOps: [], compose: 0, commands: [], clock: undefined as any, ...over,
+    statuses: [], contexts: [], state: new Map(), modelCalls: [], toolOps: [], compose: 0, commands: [], clock: undefined as any,
+    agyQuota: { five: 0.9, weekly: 0.9 }, agyQuotaCalls: 0, agyScript: 'ok', agyDenied: 'command', ...over,
   }
   w.gate = new Promise<void>(r => { w.openGate = r })
   w.clock = mock.clock(on, { now: NOW })
@@ -177,6 +201,13 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
     const [a, b] = e.argv as string[]
     w.processCalls.push([...e.argv])
     if (a === 'rm') return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    if (a === 'agy' && b === '-p' && e.argv[2] === '/quota') {
+      const n = ++w.agyQuotaCalls
+      if (w.agyQuota === null) throw new Error('spawn agy ENOENT')
+      if (w.agyQuotaRaw !== undefined) return { value: { exitCode: 0, stdout: w.agyQuotaRaw, stderr: '' } }
+      const value = { exitCode: 0, stdout: agyQuotaJson(w.agyQuota) + '\n', stderr: '' }
+      return w.agyQuotaHold ? w.agyQuotaHold(n).then(() => ({ value })) : { value }
+    }
     if (a === 'codex' && b === 'login') { w.loginChecks++; if (w.loginThrows) throw new Error('spawn codex ENOENT'); return { value: { exitCode: w.loggedIn ? 0 : 1, stdout: '', stderr: '' } } }
     if (a === 'git' && b === 'rev-parse') {
       return { value: w.toplevel === null ? { exitCode: 128, stdout: '', stderr: 'not a git repository' } : { exitCode: 0, stdout: `${w.toplevel}\n${w.commonDir}\n`, stderr: '' } }
@@ -222,6 +253,28 @@ export function world(on: any, seed: Record<string, unknown> = {}, over: Partial
   on('process.spawn', async function* (_$: any, e: any, next: any) {
     w.spawns.push({ argv: e.argv, cwd: e.cwd })
     w.during?.()
+    if (e.argv[0] === 'agy' || e.argv[3] === 'agy') {
+      if (w.agyScript === 'missing') throw new Error('spawn agy ENOENT')
+      const ev = (o: unknown) => ({ stream: 'stdout', text: JSON.stringify(o) + '\n' })
+      const step = (text: string) => ev({ event: 'step_update', step_update: { conversation_id: CONV, step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: text } })
+      const result = (r: Record<string, unknown>) => ev({ event: 'result', result: { conversation_id: CONV, num_turns: 1, ...r } })
+      let code = 0
+      try {
+        yield ev({ event: 'init', conversation_id: CONV, init: { model: 'gemini-x', tools: [] } })
+        if (w.agyScript === 'hang') await new Promise<void>(res => next.signal.addEventListener('abort', () => res(), { once: true }))
+        else if (w.agyScript === 'ok') { yield step(w.finalText); yield result({ status: 'SUCCESS', response: w.finalText }) }
+        else if (w.agyScript === 'denied') yield result({ status: 'SUCCESS', response: '', denied_actions: [{ action: w.agyDenied, display_name: 'Bash' }] })
+        else {
+          if (w.partial) yield step(w.partial)
+          const error = w.agyScript === 'limit' ? 'RESOURCE_EXHAUSTED: weekly quota exhausted' : w.failMessage
+          yield result({ status: 'ERROR', response: w.partial ?? '', error, finished_reason: 'error' })
+          code = 3
+        }
+      } finally {
+        w.spawnFinally++
+      }
+      return { value: { code, signal: null } }
+    }
     if (w.script === 'missing') throw new Error('spawn codex ENOENT')
     const ev = (o: unknown) => ({ stream: 'stdout', text: JSON.stringify(o) + '\n' })
     let code = 0

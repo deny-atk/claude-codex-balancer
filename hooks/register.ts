@@ -16,7 +16,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'balance', description: 'Show Balancer routing state, or set its mode for this session', argumentHint: '[auto|claude|codex|off]' })
+    await $.command.register({ name: 'balance', description: 'Show Balancer routing state, or set its mode for this session', argumentHint: st.opts.antigravity ? '[auto|claude|codex|antigravity|off]' : '[auto|claude|codex|off]' })
     await $.command.register({ name: 'codex', description: 'Run a task on Codex and print its report (no Claude model call)', argumentHint: '<task>' })
     await pruneRuns($, st)
     await reconcileRuns($, st)
